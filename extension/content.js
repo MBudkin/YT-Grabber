@@ -21,7 +21,6 @@
     mo.disconnect();
     try {
       chrome.runtime.onMessage.removeListener(onMessage);
-      chrome.storage.onChanged.removeListener(onStorage);
     } catch { /* extension context already gone */ }
     menu?.remove(); menu = null;
     root?.remove(); root = null;
@@ -30,7 +29,8 @@
   const I18N = globalThis.YTG_I18N;
   const t = (...a) => I18N.t(...a);
 
-  let enabled = true;
+  let enabled = false;
+  let subscribedId, requestId = 0;
   let jobs = [];
   let root = null;
   let menu = null;
@@ -80,7 +80,7 @@
   function buildMenu() {
     const m = Object.assign(document.createElement("div"), { className: "ytg-menu ytg-v2", hidden: true });
     m.setAttribute("role", "menu");
-    for (const [kind, key, shape] of [[null, "cVideo", ICON_VIDEO], ["subs", "cSubs", ICON_SUBS], ["audio", "modeAudio", ICON_AUDIO]]) {
+    for (const [kind, key, shape] of [["video", "modeVideo", ICON_VIDEO], ["subs", "cSubs", ICON_SUBS], ["audio", "modeAudio", ICON_AUDIO]]) {
       const item = button("ytg-item", "");
       item.setAttribute("role", "menuitem");
       item.append(icon(24, shape), Object.assign(document.createElement("span"), { textContent: t(key) }));
@@ -151,12 +151,12 @@
     if (!id || starting || jobs.some(j => j.videoId === id && ["running", "queued"].includes(j.status))) return;
     starting = true;
     setLabel(t("cStarting"));
-    const r = await send({ action: "quick", url: location.href, kind, title: document.title });
+    const r = await send({ action: "quick", url: "https://www.youtube.com/watch?v=" + id, kind });
     starting = false;
+    if (!alive() || id !== videoId()) return render();
     if (!r?.ok) flash(r?.error || t("error"));
     else {
-      const job = r.data;
-      if (!jobs.some(j => j.jobId === job.jobId)) jobs.push(job);
+      jobs = r.data ? [r.data] : [];
       render();
     }
   }
@@ -194,7 +194,7 @@
       fill.style.width = "0";
       root.classList.remove("ytg-indet");
       const done = mine.find(j => j.status === "done");
-      setLabel(done ? t("cDone") : t("download"));
+      setLabel(done ? t(done.existing ? "cExists" : "cDone") : t("download"));
     }
   }
 
@@ -212,7 +212,14 @@
 
   function ensure() {
     if (!alive()) return;
-    if (!enabled || !videoId()) { closeMenu(); root?.remove(); return; }
+    const id = videoId();
+    if (subscribedId !== id) {
+      jobs = [];
+      closeMenu();
+      refresh(id);
+      render();
+    }
+    if (!enabled || !id) { closeMenu(); root?.remove(); return; }
     const a = findAnchor();
     if (!a) { closeMenu(); root?.remove(); return; }
     if (root?.parentElement === a.parent) return;
@@ -239,7 +246,12 @@
 
   function onMessage(msg, _s, reply) {
     if (!alive()) return;
-    if (msg.event === "jobs") { jobs = msg.jobs; render(); }
+    if (msg.event === "jobs" && msg.videoId === videoId()) { jobs = msg.jobs; render(); }
+    if (msg.event === "pageSettings") {
+      if (!msg.pageButton) jobs = [];
+      else if (!enabled) subscribedId = undefined;
+      applySettings(msg);
+    }
     if (msg.action === "currentTime") {
       const v = document.querySelector("video");
       reply({ time: v ? v.currentTime : null });
@@ -247,22 +259,24 @@
   }
   chrome.runtime.onMessage.addListener(onMessage);
 
-  chrome.storage.local.get("settings", ({ settings }) => {
-    if (!alive()) return;
-    enabled = settings?.pageButton !== false;
-    I18N.setLanguage(settings?.language);
-    mo.observe(document.documentElement, { childList: true, subtree: true });
-    ensure();
-  });
-  function onStorage(ch) {
-    if (!ch.settings || !alive()) return;
-    const next = ch.settings.newValue || {};
-    enabled = next.pageButton !== false;
-    if (I18N.lang !== I18N.setLanguage(next.language) || !root) rebuild();
+  function applySettings(page) {
+    enabled = page.pageButton;
+    if (I18N.lang !== I18N.setLanguage(page.language)) rebuild();
     else ensure();
   }
-  chrome.storage.onChanged.addListener(onStorage);
+
+  async function refresh(id) {
+    subscribedId = id;
+    const seq = ++requestId;
+    const r = await send({ action: "jobsForTab" });
+    if (!r?.ok || !alive() || seq !== requestId || videoId() !== id) return;
+    jobs = r.data.jobs;
+    applySettings(r.data);
+    render();
+  }
+  mo.observe(document.documentElement, { childList: true, subtree: true });
   window.addEventListener("yt-navigate-start", closeMenu, on);
-  window.addEventListener("yt-navigate-finish", () => { ensure(); render(); }, on);
-  send({ action: "jobsForTab" }).then(r => { if (r?.ok && alive()) { jobs = r.data.jobs; render(); } });
+  window.addEventListener("yt-navigate-finish", () => { subscribedId = undefined; ensure(); }, on);
+  window.addEventListener("popstate", ensure, on);
+  ensure();
 })();

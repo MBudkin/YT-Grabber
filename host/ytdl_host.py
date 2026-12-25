@@ -8,6 +8,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -19,10 +20,15 @@ import uuid
 import zipfile
 from urllib.parse import urlsplit
 
+from release_verification import extract_release, verify_signature
+
 HOME = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 DATA = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "YT Grabber"
-DATA.mkdir(parents=True, exist_ok=True)
 CONFIG = DATA / "config.json"
+OUTPUTS = DATA / "outputs.sqlite3"
+CONFIG_WARNING = False
+VERSION_LOCK = threading.Lock()
+VERSION_CACHE = {}
 DEFAULT_EXE = HOME / "bin" / "yt-dlp.exe"
 DEFAULT_FFMPEG = HOME / "bin" / "ffmpeg"
 JS_RUNTIME = HOME / "bin" / "qjs.exe"
@@ -65,7 +71,7 @@ for _k, _v in _defaults.items():
 _sys32 = os.path.join(_root, "System32")
 if _sys32.lower() not in ENV.get("PATH", "").lower():
     ENV["PATH"] = _sys32 + ";" + _root + (";" + ENV["PATH"] if ENV.get("PATH") else "")
-VERSION = "1.1.2"
+VERSION = "1.1.3"
 REPO = "MBudkin/YT-Grabber"
 LOCAL = threading.local()               # per-thread UI language of the current request/job
 UPDATING = threading.Event()            # set while a self-update is downloading; blocks new jobs
@@ -74,6 +80,14 @@ MAX_UPDATE_BYTES = 600 * 1024 * 1024
 MAX_UNPACKED_BYTES = 1536 * 1024 * 1024
 UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
 EN = {
+    "Нет совместимых потоков WebM. Выберите MKV или MP4.": "No compatible WebM streams. Choose MKV or MP4.",
+    "Конфликт имён файлов": "File name conflict",
+    "Некорректный диапазон времени": "Invalid time range",
+    "Укажите полный путь к папке загрузок": "Specify an absolute download folder",
+    "Некорректный выбор браузера": "Invalid browser selection",
+    "Повреждённые настройки сохранены отдельно. Проверьте настройки помощника.": "Invalid settings were backed up. Review the helper settings.",
+    "Файл не проверен. Используйте «Показать в папке».": "Unverified file. Use Show in folder.",
+    "Не удалось проверить подпись или содержимое обновления": "Could not verify the update signature or contents",
     "Выберите язык субтитров": "Select a subtitle language",
     "Некорректная конфигурация": "Invalid configuration",
     "HTTP 403. Повторно запрашиваем ссылки на медиапотоки.": "HTTP 403. Requesting fresh media URLs.",
@@ -118,11 +132,24 @@ PROGRESS = ("download:__P__%(progress.status)s|%(progress._percent_str)s|"
             "%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|"
             "%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|"
             "%(info.playlist_index)s|%(info.n_entries)s")
+def diagnostic(text):
+    """Redact URLs and absolute paths only in free-form diagnostics, never structured results."""
+    text = re.sub(r"(?i)\b(https?://[^\s/?#]+)[^\s]*", r"\1/…", str(text))
+    text = re.sub(r"(?i)\b(https?://)[^\s/]+@", r"\1", text)
+    text = re.sub(r"""(?i)(?:\b[a-z]:[\\/]|\\\\)[^\r\n"']*""", "<path>", text)
+    return re.sub(r"(?im)\b(cookie|authorization|set-cookie)\s*:[^\r\n]*", r"\1: …", text)
+
+
+class RedactedFormatter(logging.Formatter):
+    def format(self, record):
+        return diagnostic(super().format(record))
+
+
 logger = logging.getLogger("host")
 logger.setLevel(logging.INFO)
 handler = logging.handlers.RotatingFileHandler(
     DATA / "host.log", maxBytes=LIMIT, backupCount=1, encoding="utf-8", delay=True)
-handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+handler.setFormatter(RedactedFormatter("%(asctime)s %(levelname)s %(message)s"))
 logger.addHandler(handler)
 
 
@@ -135,26 +162,48 @@ def save_config(config):
         Path(tmp.name).unlink(missing_ok=True)
 
 
+def validated_config(config, updates):
+    if not isinstance(updates, dict):
+        raise ValueError(tr("Некорректная конфигурация"))
+    for key, value in updates.items():
+        if key == "maxConcurrent":
+            if type(value) != int or value < 1:
+                raise ValueError(tr("maxConcurrent должен быть положительным целым числом"))
+        elif key not in ("ytdlpPath", "ffmpegPath", "defaultDir") or not isinstance(value, str) or "\0" in value:
+            raise ValueError(tr("Некорректное поле конфигурации"))
+        elif key == "defaultDir":
+            value = value.strip() or str(Path.home() / "Downloads" / "YT Grabber")
+            if not Path(value).is_absolute():
+                raise ValueError(tr("Укажите полный путь к папке загрузок"))
+        config[key] = value
+    return config
+
+
+def config_warning():
+    return tr("Повреждённые настройки сохранены отдельно. Проверьте настройки помощника.") if CONFIG_WARNING else ""
+
+
 def get_config(updates=None):
+    global CONFIG_WARNING
     with STATE:
+        DATA.mkdir(parents=True, exist_ok=True)
         config = dict(ytdlpPath=str(DEFAULT_EXE),
                       ffmpegPath=str(DEFAULT_FFMPEG),
                       defaultDir=str(Path.home() / "Downloads" / "YT Grabber"), maxConcurrent=2)
         exists = CONFIG.exists()
         if exists:
-            config.update(json.loads(CONFIG.read_text(encoding="utf-8-sig")))
+            try:
+                config = validated_config(config.copy(), json.loads(CONFIG.read_text(encoding="utf-8-sig")))
+            except (ValueError, RecursionError):
+                CONFIG.rename(DATA / f"config.invalid-{uuid.uuid4().hex}.json")
+                CONFIG_WARNING = True
+                exists = False
         if updates is not None:
-            if not isinstance(updates, dict):
-                raise ValueError(tr("Некорректная конфигурация"))
-            for key, value in updates.items():
-                if key == "maxConcurrent":
-                    if type(value) != int or value < 1:
-                        raise ValueError(tr("maxConcurrent должен быть положительным целым числом"))
-                elif key not in ("ytdlpPath", "ffmpegPath", "defaultDir") or not isinstance(value, str):
-                    raise ValueError(tr("Некорректное поле конфигурации"))
-                config[key] = value
+            validated_config(config, updates)
         if updates is not None or not exists:
             save_config(config)
+            if updates is not None:
+                CONFIG_WARNING = False
         return config
 
 
@@ -163,6 +212,12 @@ def encode(obj):
 
 
 def send(**msg):
+    if msg.get("type") == "error":
+        msg["message"] = diagnostic(msg["message"])
+    elif msg.get("type") == "log":
+        msg["line"] = diagnostic(msg["line"])
+    elif msg.get("type") == "updated":
+        msg["output"] = diagnostic(msg["output"])
     data = encode(msg)
     if len(data) > LIMIT:
         # Drop complete records from large lists, preserving the info schema.
@@ -321,6 +376,64 @@ def web_url(value):
     return value
 
 
+def cookie_source(value):
+    if value in ("chrome", "edge", "firefox", "brave", "", None):
+        return value or ""
+    raise ValueError(tr("Некорректный выбор браузера"))
+
+
+MEDIA_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".mp3", ".m4a", ".opus", ".flac",
+                    ".wav", ".ogg", ".aac", ".oga", ".weba", ".avi"}
+
+
+def file_identity(path):
+    path = Path(path).resolve(strict=True)
+    if path.suffix.lower() not in MEDIA_EXTENSIONS or not path.is_file():
+        return None
+    stat = path.stat()
+    identity = (os.path.normcase(str(path)), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return hashlib.sha256(encode(identity)).digest()
+
+
+def register_results(files):
+    # Store only bounded, opaque identities. Never persist URLs or paths in the index.
+    identities = []
+    for path in files:
+        try:
+            if key := file_identity(path):
+                identities.append((key,))
+        except (OSError, ValueError):
+            continue
+    if not identities:
+        return
+    try:
+        db = sqlite3.connect(OUTPUTS)
+        try:
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS outputs (identity BLOB UNIQUE)")
+                db.executemany("INSERT OR REPLACE INTO outputs VALUES (?)", identities)
+                db.execute("DELETE FROM outputs WHERE rowid NOT IN "
+                           "(SELECT rowid FROM outputs ORDER BY rowid DESC LIMIT 10000)")
+        finally:
+            db.close()
+    except sqlite3.Error:
+        logger.warning("Cannot register media for playback")
+
+
+def can_play(path):
+    key = file_identity(path)
+    if not key or not OUTPUTS.is_file():
+        return False
+    try:
+        db = sqlite3.connect(OUTPUTS)
+        try:
+            return bool(db.execute("SELECT 1 FROM outputs WHERE identity=?", (key,)).fetchone())
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return False
+
+
 def ytdlp_executable(config):
     for value in (config.get("ytdlpPath"), DEFAULT_EXE, shutil.which("yt-dlp.exe")):
         if isinstance(value, (str, Path)) and value:
@@ -330,20 +443,75 @@ def ytdlp_executable(config):
     raise ValueError(tr("Укажите полный путь к yt-dlp.exe в настройках"))
 
 
+def tool_version(exe, refresh=False):
+    with VERSION_LOCK:
+        stat = Path(exe).stat()
+        key = (exe, stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        if refresh or key not in VERSION_CACHE:
+            VERSION_CACHE.clear()
+            VERSION_CACHE[key] = capture([exe, "--ignore-config", "--version"], timeout=20)
+        return VERSION_CACHE[key]
+
+
 def media_command(config):
     exe = ytdlp_executable(config)
     args = [exe, "--ignore-config"]
     plugins = HOME / "bin" / "yt-dlp-plugins"
     if not plugins.is_dir():
         plugins = HOME / "yt-dlp-plugins"
-    if Path(exe).parent != plugins.parent and plugins.is_dir():
-        args += ["--plugin-dirs", str(plugins)]
+    if plugins.is_dir():
+        # A custom executable can have a different version of our plugins beside it.
+        args += ["--no-plugin-dirs", "--plugin-dirs", str(plugins)]
     if JS_RUNTIME.is_file():
         args += ["--js-runtimes", f"quickjs:{JS_RUNTIME}"]
     ffmpeg = ffmpeg_location(config)
     if ffmpeg:
         args += ["--ffmpeg-location", str(ffmpeg)]
     return args
+
+
+def section_range(section):
+    def seconds(value, default):
+        value = str(value if value is not None else "").strip()
+        if not value:
+            return default
+        if value == "inf" and default == "inf":
+            return value
+        if not re.fullmatch(r"-?(?:[0-9]{1,9}:){0,2}[0-9]{1,9}(?:\.[0-9]+)?", value):
+            raise ValueError(tr("Некорректный диапазон времени"))
+        whole, _, fraction = value.lstrip("-").partition(".")
+        total = 0
+        for component in whole.split(":"):
+            total = total * 60 + int(component)
+        fraction = fraction.rstrip("0")
+        sign = "-" if value.startswith("-") and (total or fraction) else ""
+        return sign + str(total) + ("." + fraction if fraction else "")
+
+    start = seconds(section.get("start"), "0")
+    end = seconds(section.get("end"), "inf")
+    if start.startswith("-") == end.startswith("-") and float(start) >= float(end):
+        raise ValueError(tr("Некорректный диапазон времени"))
+    return f"{start}-{end}"
+
+
+def video_selector(mode, quality, container, compat, fmt):
+    if not fmt:
+        height = "" if quality in ("best", "", None) else "[height<=" + str(int(quality)) + "]"
+
+        def select(codec=""):
+            video = "bv" + height + codec
+            return video if mode == "video_only" else video + "+ba/b" + height + codec
+
+        fmt = select()
+        # Apply the height cap first. Prefer even a combined AVC stream to
+        # higher-resolution AV1, then fall back to the best available codec.
+        if compat:
+            fmt = select("[vcodec~='(?i)^(avc|h264)']") + "/" + fmt
+    if container == "webm":
+        # Group filters apply to each component, including explicit ID+bestaudio.
+        fmt = (f"({fmt})[vcodec~='(?i)^(none|vp0?[89]|av0?1)([.]|$)']"
+               "[acodec~='(?i)^(none|opus|vorbis)$']")
+    return fmt
 
 
 def argv(config, url, opts, work):
@@ -354,84 +522,101 @@ def argv(config, url, opts, work):
     subs = get("subtitles") or {}
     langs = subs.get("langs") or []
     template = filename_template(get("filenameTemplate") or "%(title)s [%(id)s].%(ext)s")
+    section = get("section") or {}
+    interval = section_range(section) if any(section.get(k) not in (None, "") for k in ("start", "end")) else ""
+    categories = sorted(set(get("sponsorblock") or []))
+    audio_format = get("audioFormat") or "best"
+    audio_quality = str(get("audioQuality", "0")).upper()
+    compat = container == "mp4" and get("preferCompat", True)
     variants = []
-    if mode != "audio":
+    if "%(id)s" not in template:
+        variants.append("%(id)s")
+    if mode == "audio":
+        if re.fullmatch(r"[0-9]{1,4}K?", audio_quality):
+            variants.append(audio_quality if audio_quality.endswith("K") else "q" + audio_quality)
+    else:
         variants.append("%(height&{}p|original)s")
         if mode == "video_only":
             variants.append("video-only")
+        if fmt:
+            variants.append("fmt-%(format_id)s")
+    if interval:
+        variants.append(interval + "s")
     embed = subs.get("embed") and mode != "audio"
+    sub_format = "vtt" if embed and container == "webm" else subs.get("format")
     if subs.get("enabled"):
         if not langs:
             raise ValueError(tr("Выберите язык субтитров"))
         codes = ",".join(sorted(set(langs)))
         label = codes if re.fullmatch(r"[A-Za-z0-9,_-]{1,64}", codes) else hashlib.sha256(codes.encode()).hexdigest()[:12]
         variants.append(("subs-" if embed else "sidecar-") + label)
-    if variants:
-        suffix = re.search(r"(?:\.%\(ext\)s|\.[A-Za-z0-9]{1,8})$", template)
-        split = suffix.start() if suffix else len(template)
-        template = f"{template[:split]} [{' '.join(variants)}]{template[split:]}"
+    # Hash only options affecting the result. Transport, cookies, retry policy,
+    # playlist range, output folder and overwrite policy must not change its name.
+    flags = [
+        ("embedThumbnail", "--embed-thumbnail", False), ("splitChapters", "--split-chapters", False),
+        ("embedMetadata", "--embed-metadata", True), ("writeDescription", "--write-description", False),
+        ("writeInfoJson", "--write-info-json", False), ("writeThumbnail", "--write-thumbnail", False),
+        ("restrictFilenames", "--restrict-filenames", False)
+    ]
+    switches = [flag for option, flag, default in flags if get(option, default)]
+    switches.append("--embed-chapters" if get("embedChapters", True) else "--no-embed-chapters")
+    selector = "ba/b" if mode == "audio" else video_selector(mode, get("quality"), container, compat, fmt)
+    encoding = [audio_format, audio_quality] if mode == "audio" else [container, compat, get("fps60", True)]
+    captions = [codes, bool(embed), bool(subs.get("auto")), sub_format] if subs.get("enabled") else None
+    variant = hashlib.sha256(encode([mode, selector, encoding, interval, categories, captions, switches])).hexdigest()[:12]
+    variants.append(variant)
+    suffix = re.search(r"(?:\.%\(ext\)s|\.[A-Za-z0-9]{1,8})$", template)
+    split = suffix.start() if suffix else len(template)
+    template = f"{template[:split]} [{' '.join(variants)}]{template[split:]}"
+    lang = "en" if getattr(LOCAL, "lang", "ru") == "en" else "ru"
     args = media_command(config) + ["--newline", "--no-colors", "--encoding", "utf-8",
-            "--print", "after_move:__F__%(filepath)j", "--print", "after_move:__T__%(title)j",
             "--no-simulate", "--no-quiet", "--progress",
-            "--progress-template", PROGRESS, "-P", str(work.parent), "-P", "temp:" + str(work),
-            "-o", template]
-    if not fmt:
-        quality = get("quality", "best")
-        height = "" if quality in ("best", "", None) else "[height<=" + str(int(quality)) + "]"
-        fmt = {"audio": "ba/b", "video_only": "bv" + height,
-               "video": "bv" + height + "+ba/b" + height}[mode]
-    args += ["-f", fmt]
+            "--progress-template", PROGRESS, "-P", str(work), "-P", "temp:" + str(work / "part"),
+            "-o", template, "-f", selector]
     if mode == "audio":
-        args += ["-x", "--audio-format", get("audioFormat") or "best",
-                 "--audio-quality", str(get("audioQuality", "0"))]
+        args += ["-x", "--audio-format", audio_format, "--audio-quality", audio_quality]
     else:
         args += ["--merge-output-format", container]
         if mode != "custom":
             args += ["--remux-video", container]
         sort = ["res"]
-        if container == "mp4" and get("preferCompat", True):
-            sort.append("vcodec:h264")
         if not get("fps60", True):
             sort.append("fps:30")
-        if container == "mp4" and get("preferCompat", True):
+        if compat:
             sort.append("acodec:m4a")
         args += ["-S", ",".join(sort)]
     if subs.get("enabled"):
         args += ["--write-subs", "--sleep-subtitles", "5",
                  "--sub-langs", ",".join(langs)]
-        lang = "en" if getattr(LOCAL, "lang", "ru") == "en" else "ru"
         args += ["--use-postprocessor", f"CheckSubtitles:when=pre_process;language={lang}",
                  "--use-postprocessor", f"CheckSubtitles:when=after_move;language={lang};output={'embed' if embed else 'sidecar'}"]
         if subs.get("auto"):
             args.append("--write-auto-subs")
-        sub_format = "vtt" if embed and container == "webm" else subs.get("format")
         if sub_format:
             args += ["--convert-subs", sub_format]
         if embed:
             args.append("--embed-subs")
-    for option, flag, default in [
-        ("embedThumbnail", "--embed-thumbnail", False), ("splitChapters", "--split-chapters", False),
-        ("embedMetadata", "--embed-metadata", True), ("writeDescription", "--write-description", False),
-        ("writeInfoJson", "--write-info-json", False), ("writeThumbnail", "--write-thumbnail", False),
-        ("restrictFilenames", "--restrict-filenames", False)
-    ]:
-        if get(option, default):
-            args.append(flag)
-    args.append("--embed-chapters" if get("embedChapters", True) else "--no-embed-chapters")
+    output = f"GrabberOutput:when=pre_process;language={lang}"
+    if mode == "audio" and audio_format == "best":
+        output += ";audio_best=yes"
+    args += ["--use-postprocessor", output,
+             "--use-postprocessor", f"GrabberOutput:when=after_move;language={lang};publish=yes"]
+    args += switches
+    if get("splitChapters"):
+        args += ["-o", "chapter:" + template[:split] + " [%(section_number)03d " +
+                 " ".join(variants) + "].%(ext)s"]
     args.append("--no-overwrites" if get("noOverwrites", True) else "--force-overwrites")
     args.append("--yes-playlist" if get("playlist") else "--no-playlist")
     if get("playlist") and get("playlistItems"):
         args += ["-I", get("playlistItems")]
-    if get("sponsorblock"):
-        args += ["--sponsorblock-remove", ",".join(get("sponsorblock"))]
-    for option, flag in [("rateLimit", "-r"),
-                         ("cookiesFromBrowser", "--cookies-from-browser")]:
-        if get(option):
-            args += [flag, get(option)]
-    section = get("section") or {}
-    if section.get("start") or section.get("end"):
-        args += ["--download-sections", "*" + (section.get("start") or "0") + "-" +
-                 (section.get("end") or "inf"), "--force-keyframes-at-cuts"]
+    if categories:
+        args += ["--sponsorblock-remove", ",".join(categories)]
+    if get("rateLimit"):
+        args += ["-r", get("rateLimit")]
+    if browser := cookie_source(get("cookiesFromBrowser")):
+        args += ["--cookies-from-browser", browser]
+    if interval:
+        args += ["--download-sections", "*" + interval, "--force-keyframes-at-cuts"]
     args += ["-N", str(get("concurrentFragments", 4))]
     args += extra_arguments(get("extraArgs"))
     return args + ["--", url]
@@ -480,6 +665,7 @@ class Job:
         self.stage = stage
 
     def download(self):
+        self.existing_files = []
         opts = self.request.get("options") or {}
         folder = Path(opts.get("outputDir") or self.config["defaultDir"]).resolve()
         folder.mkdir(parents=True, exist_ok=True)
@@ -508,12 +694,15 @@ class Job:
                     line = raw.strip()
                     if line.startswith("__P__"):
                         self.report("downloading", line[5:].split("|"))
-                    elif line.startswith("__F__"):
-                        path = Path(json.loads(line[5:])).resolve()
-                        if not path.is_relative_to(folder) or not path.is_file():
+                    elif line.startswith(("__F__", "__E__")):
+                        reported = Path(json.loads(line[5:]))
+                        path = reported.resolve()
+                        if reported.is_symlink() or path.parent != folder or not path.is_file():
                             raise ValueError(tr("yt-dlp сообщил недопустимый путь к файлу"))
                         if str(path) not in files:
                             files.append(str(path))
+                            if line.startswith("__E__"):
+                                self.existing_files.append(str(path))
                     elif line.startswith("__T__"):
                         title = json.loads(line[5:])
                     elif line:
@@ -532,6 +721,10 @@ class Job:
                 message = (error or last or tr("Ошибка yt-dlp"))[-4000:]
                 if "unable to download video data: http error 403" in message.lower():
                     raise MediaForbidden(message)
+                if ("requested format is not available" in message.lower()
+                        and "--merge-output-format" in args
+                        and args[args.index("--merge-output-format") + 1] == "webm"):
+                    raise ValueError(tr("Нет совместимых потоков WebM. Выберите MKV или MP4."))
                 raise ValueError(message)
         finally:
             if proc.poll() is None:
@@ -540,7 +733,8 @@ class Job:
             forget(proc)
         if not files:
             raise ValueError(tr("yt-dlp не сообщил путь к файлу"))
-        return dict(type="done", files=files, title=title or Path(files[-1]).stem)
+        return dict(type="done", files=files, title=title or Path(files[-1]).stem,
+                    existingFiles=self.existing_files, existing=len(self.existing_files) == len(files))
 
     def run(self):
         LOCAL.lang = self.lang
@@ -549,12 +743,14 @@ class Job:
             result = self.download()
         except Exception as exc:
             result = dict(type="error", message=str(exc), files=self.files)
+        existing = set(getattr(self, "existing_files", ()))
+        register_results([path for path in self.files if path not in existing])
         with STATE:
             try:
                 logger.info("Job %s: %s", self.id, "cancelled" if self.cancelled else
                             result.get("message", result.get("type")))
                 if not STOP.is_set():
-                    send(jobId=self.id, **(dict(type="cancelled") if self.cancelled else result))
+                    send(jobId=self.id, **(dict(type="cancelled", files=self.files) if self.cancelled else result))
             finally:
                 ACTIVE.pop(self.id)
                 schedule()
@@ -613,7 +809,12 @@ def update_status(attempt):
     if not valid_attempt(attempt):
         return None
     try:
-        return json.loads((UPDATE_STATUS_DIR / f"{attempt}.json").read_text(encoding="utf-8-sig"))
+        record = json.loads((UPDATE_STATUS_DIR / f"{attempt}.json").read_text(encoding="utf-8-sig"))
+        if not isinstance(record, dict):
+            return None
+        if record.get("error"):
+            record["error"] = diagnostic(record["error"])
+        return record
     except (OSError, ValueError):
         return None
 
@@ -633,15 +834,16 @@ def self_update(url, digest, version, attempt):
     The installer (setup/update.ps1 from the new package) waits for this process to exit,
     then runs the regular install.ps1, which replaces the host and the extension files.
     """
-    if (not isinstance(url, str) or not url.startswith(f"https://github.com/{REPO}/releases/download/")
-            or not url.endswith(".zip")):
+    if not isinstance(url, str) or url not in {
+        f"https://github.com/{REPO}/releases/download/{prefix}{version}/YT-Grabber.zip" for prefix in ("", "v")
+    }:
         raise ValueError(tr("Недопустимый адрес обновления"))
     if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ValueError(tr("Нет контрольной суммы обновления"))
     if not getattr(sys, "frozen", False):
         raise ValueError(tr("Автообновление работает только в установленной версии"))
-    if (not isinstance(version, str) or not re.fullmatch(r"\d+(\.\d+){1,3}", version)
-            or not valid_attempt(attempt)):
+    if (not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,5}(\.[0-9]{1,5}){2}", version)
+            or tuple(map(int, version.split("."))) <= tuple(map(int, VERSION.split("."))) or not valid_attempt(attempt)):
         raise ValueError(tr("Недопустимый адрес обновления"))
     with STATE:
         if ACTIVE or PENDING:
@@ -673,12 +875,11 @@ def self_update(url, digest, version, attempt):
         with zipfile.ZipFile(archive) as z:
             if sum(m.file_size for m in z.infolist()) > MAX_UNPACKED_BYTES:
                 raise ValueError(tr("Архив обновления слишком большой"))
-            for member in z.infolist():
-                if not (target / member.filename).resolve().is_relative_to(target):
-                    raise ValueError(tr("Архив обновления повреждён"))
-            z.extractall(target)
+            try:
+                package = extract_release(z, target, version)
+            except (ValueError, KeyError, zipfile.BadZipFile) as exc:
+                raise ValueError(tr("Не удалось проверить подпись или содержимое обновления")) from exc
         archive.unlink()
-        package = target / "YT-Grabber"
         script = package / "setup" / "update.ps1"
         manifest = package / "app" / "extension" / "manifest.json"
         if not (package / "app" / "ytdl_host.exe").is_file() or not script.is_file() or not manifest.is_file():
@@ -709,25 +910,39 @@ def handle(req):
         cmd = req["cmd"]
         cfg = get_config()
         if cmd == "ping":
+            if valid_attempt(req.get("attempt")):
+                send(id=rid, type="pong", hostVersion=VERSION, update=update_status(req["attempt"]))
+                return
             exe = ytdlp_executable(cfg)
             ffmpeg = ffmpeg_location(cfg)
             send(id=rid, type="pong", hostVersion=VERSION,
-                 ytdlpVersion=capture([exe, "--ignore-config", "--version"], timeout=20),
+                 ytdlpVersion="" if req.get("fast") else tool_version(exe, req.get("refresh", False)),
                  ffmpeg=ffmpeg is not None, ffmpegPath=str(ffmpeg or cfg["ffmpegPath"]),
-                 defaultDir=cfg["defaultDir"], ytdlpPath=exe, update=update_status(req.get("attempt")))
+                 defaultDir=cfg["defaultDir"], ytdlpPath=exe, configWarning=config_warning())
         elif cmd == "info":
             url = web_url(req["url"])
-            args = media_command(cfg) + ["-J", "--no-warnings", "--encoding", "utf-8",
-                    "--flat-playlist" if req.get("playlist") else "--no-playlist", "--", url]
+            args = media_command(cfg) + ["-J", "--no-warnings", "--encoding", "utf-8"]
+            if browser := cookie_source(req.get("cookiesFromBrowser")):
+                if urlsplit(url).hostname != "www.youtube.com" or urlsplit(url).scheme != "https":
+                    raise ValueError(tr("Некорректный выбор браузера"))
+                args += ["--cookies-from-browser", browser]
+            args += ["--flat-playlist" if req.get("playlist") else "--no-playlist", "--", url]
             send(id=rid, type="info", data=metadata(json.loads(capture(args))))
         elif cmd in ("get_config", "set_config"):
             if cmd == "set_config":
                 cfg = get_config(req["config"])
                 with STATE:
                     schedule()
-            send(id=rid, type="config", config=cfg)
+            send(id=rid, type="config", config=cfg, configWarning=config_warning())
         elif cmd == "download":
             web_url(req["url"])
+            options = req.get("options") or {}
+            if options.get("outputDir") and not Path(options["outputDir"]).is_absolute():
+                raise ValueError(tr("Укажите полный путь к папке загрузок"))
+            if cookie_source(options.get("cookiesFromBrowser")):
+                url = urlsplit(req["url"])
+                if url.hostname != "www.youtube.com" or url.scheme != "https":
+                    raise ValueError(tr("Некорректный выбор браузера"))
             job = Job(req, cfg)
             with STATE:
                 if UPDATING.is_set():
@@ -744,7 +959,7 @@ def handle(req):
                 if job:
                     PENDING.remove(job)
                     send(id=rid, type="ok")
-                    job.event("cancelled")
+                    job.event("cancelled", files=[])
                 elif jid in ACTIVE:
                     job = ACTIVE[jid]
                     kill(job.process)
@@ -762,15 +977,15 @@ def handle(req):
             else:
                 if cmd == "open_folder" and not path.is_dir():
                     raise ValueError(tr("Укажите путь к папке"))
-                if cmd == "open_file" and not path.is_file():
-                    raise ValueError(tr("Укажите путь к файлу"))
+                if cmd == "open_file" and not can_play(path):
+                    raise ValueError(tr("Файл не проверен. Используйте «Показать в папке»."))
                 os.startfile(path)
             send(id=rid, type="ok")
         elif cmd == "update_ytdlp":
             exe = ytdlp_executable(cfg)
             output = capture([exe, "--ignore-config", "-U"], timeout=300)
             send(id=rid, type="updated", output=output[-16000:],
-                 ytdlpVersion=capture([exe, "--ignore-config", "--version"], timeout=20))
+                 ytdlpVersion=tool_version(exe, refresh=True))
         elif cmd == "self_update":
             self_update(req.get("url"), req.get("digest"), req.get("version"), req.get("attempt"))
             send(id=rid, type="update_started")
@@ -783,7 +998,7 @@ def handle(req):
         send(id=rid, type="error", message=str(exc)[:4000])
 
 
-def main():
+def serve():
     import msvcrt
     for stream in (sys.stdin, sys.stdout):
         msvcrt.setmode(stream.fileno(), os.O_BINARY)
@@ -829,6 +1044,29 @@ def main():
         deadline = time.monotonic() + 5
         while ACTIVE and time.monotonic() < deadline:
             time.sleep(.02)
+
+
+def main():
+    if sys.argv[1:2] == ["--verify-manifest"]:
+        # A manual install or migration from a pre-signature helper can also check
+        # the release with the packaged verifier before replacing installed files.
+        raw = (HOME.parent / "release.json").read_bytes()
+        verify_signature(raw, (HOME.parent / "release.sig").read_bytes())
+        if sys.argv[2:] != [VERSION] or json.loads(raw)["version"] != VERSION:
+            raise SystemExit(1)
+        return
+    if sys.argv[1:2] == ["--self-test"]:
+        # Installer already holds activity.lock. Never touch the user's config here.
+        extension = json.loads((HOME / "extension/manifest.json").read_text(encoding="utf-8-sig"))
+        if (sys.argv[2:] != [VERSION] or extension.get("version") != VERSION or
+                not all(path.is_file() for path in (DEFAULT_EXE, JS_RUNTIME, DEFAULT_FFMPEG / "ffmpeg.exe",
+                                                    DEFAULT_FFMPEG / "ffprobe.exe", HOME / "bin/yt-dlp-plugins/ytgrabber.zip"))):
+            raise SystemExit(1)
+        return
+    DATA.mkdir(parents=True, exist_ok=True)
+    # All browser profiles share this directory. The installer requires an exclusive handle.
+    with (DATA / "activity.lock").open("a+b"):
+        serve()
 
 
 if __name__ == "__main__":

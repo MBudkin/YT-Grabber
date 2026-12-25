@@ -11,6 +11,8 @@
 
 Видео по умолчанию сохраняются в папке «Загрузки\YT Grabber».
 Обновления устанавливаются из расширения (Настройки → Обновления).
+Перед ручной установкой дождитесь завершения загрузок во всех профилях браузера.
+Для старых загрузок используйте «Показать в папке».
 Вручную: распакуйте новый архив и снова запустите Install.bat.
 Для удаления запустите Uninstall.bat и удалите расширение в браузере.
 Скачанные видео сохранятся.
@@ -25,4 +27,6 @@ YT Grabber for Windows 10/11 x64
 4. On a video page click the YT Grabber icon and pick a format.
 
 Updates are installed from the extension (Settings -> Updates).
+Before installing manually, let downloads finish in all browser profiles.
+For older downloads use Show in folder.
 To uninstall, run Uninstall.bat and remove the extension. Downloads are kept.

@@ -74,15 +74,63 @@ export const SPONSOR_CATS = [
 ];
 
 export function deepMerge(base, over) {
-  if (Array.isArray(base) || typeof base !== "object" || base === null) return over === undefined ? base : over;
-  const out = { ...base };
+  if (Array.isArray(base) || typeof base !== "object" || base === null) return structuredClone(over === undefined ? base : over);
+  const out = structuredClone(base);
   for (const k of Object.keys(over || {})) {
     if (["__proto__", "constructor", "prototype"].includes(k)) continue;
     const b = base[k], o = over[k];
     out[k] = b && typeof b === "object" && !Array.isArray(b) && o && typeof o === "object" && !Array.isArray(o)
-      ? deepMerge(b, o) : o;
+      ? deepMerge(b, o) : structuredClone(o);
   }
   return out;
+}
+
+// Keep in sync with open_file on the host. A sidecar may only be revealed.
+export function isMediaPath(path) {
+  return typeof path === "string" && /\.(mp4|mkv|webm|mov|m4v|mp3|m4a|opus|flac|wav|ogg|aac|oga|weba|avi)$/i.test(path);
+}
+
+// Mirror the host's selector for the size estimate and the WebM preflight.
+// yt-dlp returns formats in ascending preference, so the last match wins ties.
+export function selectStreams(formats, opts) {
+  const videoMode = opts.mode !== "audio" || !!opts.formatId;
+  const compat = videoMode && opts.container === "mp4" && opts.preferCompat;
+  const webm = videoMode && opts.container === "webm";
+  const allowed = formats.filter(f => !webm ||
+    (f.vcodec === "none" || /^(vp0?[89]|av0?1)(\.|$)/i.test(f.vcodec)) &&
+    (f.acodec === "none" || /^(opus|vorbis)$/i.test(f.acodec)));
+  const audio = allowed.filter(f => f.vcodec === "none" && f.acodec !== "none");
+  const bestAudio = (compat && audio.findLast(f => /^(aac|mp4a)/i.test(f.acodec) || f.ext === "m4a")) || audio.at(-1);
+  if (opts.formatId) {
+    const [id, addAudio] = opts.formatId.split("+");
+    const chosen = allowed.find(f => f.format_id === id);
+    if (!chosen || (addAudio && !bestAudio)) return [];
+    return addAudio ? [chosen, bestAudio] : [chosen];
+  }
+  if (!videoMode) return bestAudio ? [bestAudio] : [];
+  const cap = opts.quality === "best" ? Infinity : opts.quality;
+  const videos = allowed.filter(f => f.vcodec !== "none" && f.height > 0 && f.height <= cap)
+    .sort((a, b) => a.height - b.height || (!opts.fps60 && Number(a.fps <= 30) - Number(b.fps <= 30)));
+  const groups = compat ? [videos.filter(f => /^(avc|h264)/i.test(f.vcodec)), videos] : [videos];
+  for (const group of groups) {
+    const video = group.findLast(f => f.acodec === "none");
+    if (opts.mode === "video_only") {
+      if (video) return [video];
+      continue;
+    }
+    if (video && bestAudio) return [video, bestAudio];
+    const combined = group.findLast(f => f.acodec !== "none");
+    if (combined) return [combined];
+  }
+  return [];
+}
+
+// Also protect messages from older hosts and errors already stored in history.
+export function diagnostic(message) {
+  return String(message || "")
+    .replace(/\b(cookie|authorization|set-cookie)\s*:[^\r\n]*/gi, "$1: […]")
+    .replace(/https?:\/\/[^\s"'<>]+/gi, url => url.split(/[?#]/, 1)[0].replace(/\/\/[^/]*@/, "//"))
+    .replace(/(?:\b[a-z]:[\\/]|\\\\)[^"<>\r\n|:*]*/gi, "[…]");
 }
 
 export async function getSettings() {
@@ -162,7 +210,10 @@ export function fmtDate(ts) {
 export function describeOptions(o) {
   const parts = [];
   if (o.formatId) parts.push(t("dFormat", o.formatId));
-  else if (o.mode === "audio") parts.push((o.audioFormat === "best" ? t("dAudio") : o.audioFormat.toUpperCase()));
+  else if (o.mode === "audio") {
+    parts.push(o.audioFormat === "best" ? t("dAudio") : o.audioFormat.toUpperCase());
+    if (o.audioFormat !== "best" && /^\d+K$/i.test(o.audioQuality)) parts.push(t("kbps", parseInt(o.audioQuality, 10)));
+  }
   else {
     parts.push(o.quality === "best" ? t("dBest") : (o.quality >= 2160 ? "4K" : o.quality + "p"));
     parts.push(o.container.toUpperCase());
@@ -170,7 +221,7 @@ export function describeOptions(o) {
   }
   if (o.subtitles?.enabled) parts.push(t("dSubs", (o.subtitles.langs || []).join(",")));
   if (o.sponsorblock?.length) parts.push("SponsorBlock");
-  if (o.section?.start || o.section?.end) parts.push(t("dSection"));
+  if (o.section?.start || o.section?.end) parts.push(t("dSection") + " " + (o.section.start || "0:00") + "–" + (o.section.end || "…"));
   if (o.playlist) parts.push(t("dPlaylist"));
   return parts.join(" · ");
 }

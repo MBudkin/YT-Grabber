@@ -11,7 +11,7 @@ Chrome extension (MV3)  <--native messaging (stdio JSON)-->  host/ytdl_host.py  
 
 ## Distribution
 
-`build/build.ps1` freezes the host with PyInstaller and creates `dist/YT-Grabber.zip`.
+`build/build.ps1` freezes the host with PyInstaller and creates `dist/dev/YT-Grabber.zip` for local testing. Use `-SignRelease` for `dist/YT-Grabber.zip`.
 Install.bat copies the app to `%LOCALAPPDATA%\YT Grabber`. That directory contains
 the console-subsystem host, its runtime, config.json, host.log, the native manifest,
 the unpacked extension, and bin/ with yt-dlp, QuickJS-NG and the shared FFmpeg tools.
@@ -20,7 +20,7 @@ The native manifest points directly at ytdl_host.exe. The browser user loads ext
 ## Native messaging framing
 4-byte little-endian length + UTF-8 JSON, both directions. Host must use binary stdin/stdout
 (`sys.stdin.buffer`, `sys.stdout.buffer`), flush after each message, and serialize writes with a lock
-(several threads send). Max message host->Chrome is 1 MB: trim `info` payloads (no raw `formats` dump, no `http_headers`).
+(several threads send). Max message host->Chrome is 1 MB. Trim `info` payloads (no raw `formats` dump, no `http_headers`).
 Nothing else may be printed to stdout. Log to `%LOCALAPPDATA%\YT Grabber\host.log` (rotate/truncate at ~1 MB).
 
 ## Protocol
@@ -30,17 +30,17 @@ Async job events carry `jobId` (and no `id`).
 ### Requests -> replies
 | request | reply |
 |---|---|
-| `{id, cmd:"ping"}` | `{id, type:"pong", hostVersion, ytdlpVersion, ffmpeg: bool, ffmpegPath, ytdlpPath, defaultDir}` |
-| `{id, cmd:"info", url, playlist?:bool}` | `{id, type:"info", data}` (see below) or `{id, type:"error", message}` |
+| `{id, cmd:"ping", fast?:bool, refresh?:bool, attempt?:string}` | `{id, type:"pong", hostVersion, ytdlpVersion, ffmpeg: bool, ffmpegPath, ytdlpPath, defaultDir, configWarning}` — fast skips the version subprocess, refresh bypasses the version cache. A valid update attempt returns only `{id, type:"pong", hostVersion, update}` |
+| `{id, cmd:"info", url, playlist?:bool, cookiesFromBrowser?:string}` | `{id, type:"info", data}` (see below) or `{id, type:"error", message}` |
 | `{id, cmd:"download", url, options}` | `{id, type:"started", jobId}` then job events |
 | `{id, cmd:"cancel", jobId}` | `{id, type:"ok"}` (+ job emits `cancelled`) |
 | `{id, cmd:"pick_folder", initial?}` | `{id, type:"folder", path}` (`path:null` if cancelled). Native Windows folder dialog, must appear on top (use PowerShell `System.Windows.Forms.FolderBrowserDialog` with a TopMost owner form, or tkinter with `-topmost`). |
 | `{id, cmd:"open_folder", path}` | `{id, type:"ok"}` — opens Explorer at folder |
 | `{id, cmd:"reveal", path}` | `{id, type:"ok"}` — `explorer /select,"file"` |
-| `{id, cmd:"open_file", path}` | `{id, type:"ok"}` — `os.startfile` |
+| `{id, cmd:"open_file", path}` | `{id, type:"ok"}` — registered, unchanged media only. Other results may be revealed in Explorer |
 | `{id, cmd:"update_ytdlp"}` | `{id, type:"updated", output, ytdlpVersion}` (runs `yt-dlp -U`) |
-| `{id, cmd:"self_update", url, digest}` | `{id, type:"update_started"}` — downloads a `github.com/MBudkin/YT-Grabber/releases/download/…zip`, verifies `sha256:` digest, starts detached `setup/update.ps1 -WaitPid <host pid>` from the new package, then the host exits. Refused while jobs are active. |
-| `{id, cmd:"get_config"}` / `{id, cmd:"set_config", config}` | `{id, type:"config", config}` — keys: `ytdlpPath`, `ffmpegPath`, `defaultDir`, `maxConcurrent` (default 2) |
+| `{id, cmd:"self_update", url, digest, version, attempt}` | `{id, type:"update_started"}` — downloads a `github.com/MBudkin/YT-Grabber/releases/download/…zip`, verifies the SHA-256 digest, publisher signature, version and all file hashes, then starts detached `setup/update.ps1 -WaitPid <host pid>` from the new package, then the host exits. Refused while jobs are active. |
+| `{id, cmd:"get_config"}` / `{id, cmd:"set_config", config}` | `{id, type:"config", config, configWarning}` — keys: `ytdlpPath`, `ffmpegPath`, `defaultDir`, `maxConcurrent` (default 2) |
 | unknown | `{id, type:"error", message}` |
 
 `info.data`:
@@ -58,9 +58,9 @@ Use `yt-dlp -J --no-warnings` (with `--flat-playlist` when playlist URL and play
 - `{type:"progress", jobId, percent (number 0-100|null), speed (str), eta (str), downloaded (bytes|null), total (bytes|null), stage, item?: "2/10"}`
   `stage` ∈ `"queued" | "downloading" | "merging" | "postprocessing"`. Throttle to ≤ 4 msgs/sec per job.
 - `{type:"log", jobId, line}` — non-progress stderr/stdout lines (throttled, only last ~200 kept by UI).
-- `{type:"done", jobId, files:[absolute paths], title}`
-- `{type:"error", jobId, message}` — last meaningful `ERROR:` line from yt-dlp
-- `{type:"cancelled", jobId}` — kill the whole process tree (`taskkill /T /F /PID`), then try deleting `*.part` / `*.ytdl` files of this job.
+- `{type:"done", jobId, files:[absolute paths], title, existing:bool, existingFiles:[absolute paths]}`
+- `{type:"error", jobId, message, files:[already published items]}` — last meaningful `ERROR:` line from yt-dlp
+- `{type:"cancelled", jobId, files:[already published items]}` — kill the whole process tree (`taskkill /T /F /PID`), then try deleting `*.part` / `*.ytdl` files of this job.
 
 ### download `options` (all optional; build a yt-dlp argv list — never shell=True)
 ```js
@@ -70,7 +70,7 @@ Use `yt-dlp -J --no-warnings` (with `--flat-playlist` when playlist URL and play
   mode: "video" | "audio" | "video_only",
   quality: "best" | 2160 | 1440 | 1080 | 720 | 480 | 360 | 240 | 144,  // max height
   container: "mp4" | "mkv" | "webm",   // video: --merge-output-format; mp4 prefers avc1/m4a for compatibility when preferCompat
-  preferCompat: true,                   // mp4: prefer h264+aac (-S "vcodec:h264,res,acodec:m4a") so it plays everywhere
+  preferCompat: true,                   // mp4: prefer H.264 before resolution within the height limit, then AAC audio
   fps60: true,                          // allow >30fps (false -> -S fps:30 style: prefer <=30)
   audioFormat: "mp3"|"m4a"|"opus"|"flac"|"wav"|"best", audioQuality: "0".."10" or "192K"
   formatId: "",                         // advanced: raw -f string; overrides mode/quality
@@ -88,17 +88,17 @@ Use `yt-dlp -J --no-warnings` (with `--flat-playlist` when playlist URL and play
 }
 ```
 Additional arguments are split with shlex (posix=False) and appended before the URL.
-The host accepts a fixed set of flags for download tuning. Output locations, configuration
+The host accepts a fixed set of flags for download tuning. Time ranges, audio settings, selected format, languages and processing options distinguish outputs. The variant key excludes transport and retry options. Output locations, configuration
 loading, external programs and lifecycle hooks are controlled by the host. Filename templates
 produce a single filename in the selected download folder.
-Always add: `--newline --no-colors --encoding utf-8 --ffmpeg-location <ffmpeg dir if known> -P <outputDir> -o <template>`
+Always add: `--newline --no-colors --encoding utf-8 --ffmpeg-location <ffmpeg dir if known> -P <job directory> -P temp:<job directory>/part -o <template>`
 `--progress-template "download:__P__%(progress.status)s|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(info.playlist_index)s|%(info.n_entries)s"`
-`--print after_move:__F__%(filepath)s` (collect files) — note `--print` implies quiet/simulate unless `--no-simulate`; use `--no-simulate` or `--print-to-file`-free alternative: `--exec` is NOT wanted. Verify the chosen combination actually downloads AND prints.
+The GrabberOutput postprocessor reports JSON-quoted paths via `__F__` for newly published files or `__E__` for existing files, and titles via `__T__`. It publishes each playlist item after successful processing. Each job stages its own files inside the output directory. With overwrite protection a conflicting publication fails, while a repeat found before downloading is marked as existing.
 Detect stage from lines: `[Merger]` -> merging; `[ExtractAudio]`, `[EmbedSubtitle]`, `[FFmpeg...]`, `[SponsorBlock]`, `[ModifyChapters]`, `[Metadata]`, `[EmbedThumbnail]` -> postprocessing.
 Subprocess: `creationflags=CREATE_NO_WINDOW`, stdout+stderr merged, decode utf-8 errors=replace, env `PYTHONIOENCODING=utf-8`.
 Concurrency: queue jobs beyond `maxConcurrent` (emit progress stage "queued").
 
-## Extension (Opus)
+## Extension
 - Popup: current YouTube tab detected -> preview (thumb/title/duration), Quick tab (preset chips: "Лучшее MP4", "1080p", "720p", "Аудио MP3", subtitles toggle + lang), Advanced tab (all options), folder picker, Download button.
   Active downloads with progress + cancel; recent history (last 30) with open file / show in folder / re-download / remove.
 - Button injected on YouTube watch page next to like/share -> one-click download with default preset.
@@ -121,3 +121,9 @@ Each attempt has a random id (`self_update.attempt`). `update.ps1` (single insta
 extension refuses to start the helper except for the poller; the host refuses new downloads while it
 fetches an update. After reload the extension re-injects the content script into open YouTube tabs.
 yt-dlp itself is updated daily (`autoUpdateYtdlp`).
+
+## Release integrity and recovery in 1.1.3
+
+The updater verifies the RSA-PSS signature of `release.json` before extracting any executable content. All files must match the signed inventory. See [the release guide](build/RELEASE.md) for signing and verification.
+Every running helper holds a shared handle to `activity.lock`. Setup waits for exclusive access and for legacy helpers to exit. It stages the new files, moves managed files aside, checks the installed version and starts the helper with `--self-test`. On failure it restores the prior files and registration.
+The extension restricts local storage to trusted contexts and sends each YouTube tab only the status for its own video. The worker reconciles session jobs with durable history by job ID, preferring completed records. A failed history write leaves the result visible and schedules another attempt.

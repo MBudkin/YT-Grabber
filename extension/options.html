@@ -41,7 +41,9 @@
       <span data-i18n="helper"></span><b id="stHost" data-i18n="checking"></b>
       <span>yt-dlp</span><b id="stYtdlp">—</b>
       <span>ffmpeg</span><b id="stFfmpeg">—</b>
+      <span data-i18n="lastInstall"></span><b id="stUpdate">—</b>
     </div>
+    <div id="configWarning" role="status" class="banner" hidden></div>
     <div class="actions">
       <button id="recheck" class="btn small" data-i18n="recheck"></button>
       <button id="updateYtdlp" class="btn small" data-i18n="updateYtdlp"></button>
@@ -68,7 +70,7 @@
     <h2 data-i18n="paths"></h2>
     <div class="grid">
       <span data-i18n="defaultDir"></span>
-      <div class="rowi"><input id="cfgDir"><button id="pickDir" class="btn small" data-i18n="browse"></button></div>
+      <div class="rowi"><input id="cfgDir" data-i18n-placeholder="defaultDownloads"><button id="pickDir" class="btn small" data-i18n="browse"></button></div>
       <span>yt-dlp.exe</span><input id="cfgYtdlp">
       <span data-i18n="ffmpegLbl"></span><input id="cfgFfmpeg" data-i18n-placeholder="bundled">
       <span data-i18n="concurrent"></span>

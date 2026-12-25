@@ -1,10 +1,14 @@
 import {
   HOST_NAME, HISTORY_LIMIT, GITHUB_REPO, getSettings, saveSettings, parseYouTube, deepMerge, describeOptions,
-  compareVersions, t, I18N
+  compareVersions, diagnostic, isMediaPath, t, I18N
 } from "./common.js";
 
+// Only extension pages and the worker need access to settings, paths and history.
+chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+
 // Resolve the UI language before anything user-visible is produced.
-const languageReady = getSettings().catch(() => null);
+let pageButtonEnabled = true;
+const languageReady = getSettings().then(s => { pageButtonEnabled = s.pageButton !== false; }).catch(() => null);
 
 // ---------------------------------------------------------------- native host
 let port = null;
@@ -16,14 +20,18 @@ let idleTimer = null;
 const jobs = new Map();             // jobId -> job
 const logs = new Map();             // jobId -> string[]
 let jobsReady;
+let history = [];
 let historyWrites = Promise.resolve();
 let settingsWrites = Promise.resolve();
+const archiving = new Set();
+const RETRY_ALARM = "ytg-history-retry";
+let retryTimer = null;
 
 function friendlyHostError(msg) {
   if (!msg) return t("errLost");
   if (/not found|not registered|forbidden/i.test(msg)) return t("errNotInstalled");
   if (/exited/i.test(msg)) return t("errExited");
-  return msg;
+  return diagnostic(msg);
 }
 
 function connect() {
@@ -39,7 +47,7 @@ function connect() {
     for (const j of jobs.values()) {
       if (j.status === "running" || j.status === "queued") {
         Object.assign(j, { status: "error", error: lastHostError, finishedAt: Date.now() });
-        addHistory(j).catch(console.error);
+        addHistory(j);
       }
     }
     changed();
@@ -102,7 +110,7 @@ function onHostMessage(msg) {
     const p = pending.get(msg.id);
     pending.delete(msg.id);
     clearTimeout(p.timer);
-    if (msg.type === "error") p.reject(new Error(msg.message || t("errHost")));
+    if (msg.type === "error") p.reject(new Error(diagnostic(msg.message) || t("errHost")));
     else if (msg.type !== p.expected || (msg.type === "started" && !msg.jobId))
       p.reject(new Error(t("errUnexpected")));
     else p.resolve(msg);
@@ -111,7 +119,7 @@ function onHostMessage(msg) {
   }
   if (!msg.jobId) return;
   const j = jobs.get(msg.jobId);
-  if (!j) return;
+  if (!j || !isActive(j)) return;
   switch (msg.type) {
     case "progress":
       j.status = msg.stage === "queued" ? "queued" : "running";
@@ -125,29 +133,25 @@ function onHostMessage(msg) {
       break;
     case "log": {
       const arr = logs.get(j.jobId) || [];
-      arr.push(msg.line);
+      arr.push(diagnostic(msg.line));
       if (arr.length > 200) arr.splice(0, arr.length - 200);
       logs.set(j.jobId, arr);
       break;
     }
     case "done":
-      Object.assign(j, { status: "done", percent: 100, files: msg.files || [], finishedAt: Date.now() });
-      if (msg.title && !j.titleFromPage) j.title = msg.title;
-      addHistory(j).catch(console.error);
-      notify(j, t("notifDone"), j.title);
-      changed();
-      scheduleIdle();
-      break;
     case "error":
-      Object.assign(j, { status: "error", error: msg.message || t("errUnknown"), files: msg.files || [], finishedAt: Date.now() });
-      addHistory(j).catch(console.error);
-      notify(j, t("notifError"), (j.title ? j.title + "\n" : "") + j.error);
-      changed();
-      scheduleIdle();
-      break;
     case "cancelled":
-      Object.assign(j, { status: "cancelled", finishedAt: Date.now() });
-      addHistory(j).catch(console.error);
+      Object.assign(j, { status: msg.type, files: msg.files || [], finishedAt: Date.now(),
+        existing: msg.existing === true, existingFiles: msg.existingFiles || [] });
+      if (msg.type === "done") {
+        j.percent = 100;
+        if (msg.title && !j.titleFromPage) j.title = msg.title;
+        notify(j, t(j.existing ? "alreadyExists" : "notifDone"), j.title);
+      } else if (msg.type === "error") {
+        j.error = diagnostic(msg.message) || t("errUnknown");
+        notify(j, t("notifError"), (j.title ? j.title + "\n" : "") + j.error);
+      }
+      addHistory(j);
       changed();
       scheduleIdle();
       break;
@@ -155,6 +159,24 @@ function onHostMessage(msg) {
 }
 
 // ---------------------------------------------------------------- state & broadcast
+// Chrome may still be writing a progress snapshot when a job finishes. Coalesce
+// intervening snapshots, but never let an older write land after a newer one.
+let savingSession = false, sessionDirty = false, sessionRetry = null;
+async function saveSession() {
+  sessionDirty = true;
+  if (savingSession) return;
+  clearTimeout(sessionRetry);
+  savingSession = true;
+  try {
+    while (sessionDirty) {
+      sessionDirty = false;
+      await chrome.storage.session.set({ jobs: jobList() });
+    }
+  } catch {
+    sessionRetry = setTimeout(saveSession, 2000);
+  } finally { savingSession = false; }
+}
+
 let bcTimer = null;
 function changed(throttle = false) {
   updateBadge();
@@ -163,7 +185,7 @@ function changed(throttle = false) {
   bcTimer = setTimeout(() => {
     bcTimer = null;
     const list = jobList();
-    chrome.storage.session.set({ jobs: list }).catch(() => {});
+    saveSession();
     chrome.runtime.sendMessage({ event: "jobs", jobs: list }).catch(() => {});
     broadcastToTabs(list);
   }, throttle ? 250 : 0);
@@ -176,17 +198,29 @@ function jobList() {
 }
 
 function loadJobs() {
-  return jobsReady ??= chrome.storage.session.get("jobs").then(async ({ jobs: saved }) => {
-    for (const j of saved || []) {
+  return jobsReady ??= Promise.all([
+    chrome.storage.session.get("jobs"), chrome.storage.local.get("history"), languageReady
+  ]).then(([{ jobs: saved = [] }, local]) => {
+    history = (local.history || []).map(h => h.error ? { ...h, error: diagnostic(h.error) } : h);
+    const recorded = new Map(history.filter(h => !isActive(h)).map(h => [h.key, h]));
+    for (const j of saved) {
+      const entry = recorded.get(j.jobId);
+      if (entry) {
+        jobs.set(j.jobId, { ...entry, jobId: j.jobId, status: entry.status || "done",
+          startedAt: j.startedAt, finishedAt: entry.date, archived: true });
+        continue;
+      }
+      if (j.archived) continue;  // deleted or aged out of history
+      if (j.error) j.error = diagnostic(j.error);
       if (isActive(j)) {
         Object.assign(j, { status: "error", error: t("errInterrupted"),
           finishedAt: Date.now() });
       }
       jobs.set(j.jobId, j);
-      if (!j.archived && j.status !== "done") await addHistory(j);
+      addHistory(j);
     }
     changed();
-  });
+  }).catch(e => { jobsReady = null; throw e; });
 }
 
 function updateBadge() {
@@ -195,37 +229,74 @@ function updateBadge() {
   chrome.action.setBadgeBackgroundColor({ color: "#ff5a36" });
 }
 
-async function broadcastToTabs(list) {
-  const brief = list.filter(j => j.videoId).map(j => ({
-    videoId: j.videoId, status: j.status, percent: j.percent, stage: j.stage, jobId: j.jobId
-  }));
+function pageSettings(settings) {
+  return { language: I18N.setLanguage(settings?.language), pageButton: settings?.pageButton !== false };
+}
+
+function jobsForVideo(list, videoId) {
+  if (!videoId) return [];
+  const mine = list.filter(j => j.videoId === videoId);
+  const job = mine.find(isActive) || mine.find(j => j.status === "done");
+  if (!job) return [];
+  return [{ videoId, status: job.status, percent: job.percent, stage: job.stage, existing: !!job.existing }];
+}
+
+async function broadcastToTabs(list, settings) {
+  if (!settings && !pageButtonEnabled) return;
   const tabs = await chrome.tabs.query({ url: ["*://www.youtube.com/*", "*://m.youtube.com/*"] }).catch(() => []);
-  for (const t of tabs) chrome.tabs.sendMessage(t.id, { event: "jobs", jobs: brief }).catch(() => {});
+  for (const tab of tabs) {
+    const videoId = parseYouTube(tab.url)?.id;
+    if (!videoId && !settings) continue;
+    const message = settings ? { event: "pageSettings", ...settings }
+      : { event: "jobs", videoId, jobs: jobsForVideo(list, videoId) };
+    chrome.tabs.sendMessage(tab.id, message, { frameId: 0 }).catch(() => {});
+  }
 }
 
 function updateHistory(transform) {
   const write = historyWrites.then(async () => {
-    const { history = [] } = await chrome.storage.local.get("history");
-    await chrome.storage.local.set({ history: transform(history) });
+    const next = transform(history);
+    if (next === history) return;
+    await chrome.storage.local.set({ history: next });
+    history = next;
   });
   historyWrites = write.catch(() => {});
   return write;
 }
 
-function addHistory(j) {
+async function addHistory(j) {
+  if (archiving.has(j.jobId)) return;
+  archiving.add(j.jobId);
   const entry = {
     key: j.jobId, url: j.url, videoId: j.videoId, title: j.title, thumbnail: j.thumbnail,
-    status: j.status, error: j.error, files: j.files || [], label: j.label, options: j.options, date: j.finishedAt
+    status: j.status, error: j.error, files: j.files || [], label: j.label, options: j.options, date: j.finishedAt,
+    existing: !!j.existing, existingFiles: j.existingFiles || []
   };
-  return updateHistory(history => [entry, ...history.filter(h => h.key !== j.jobId)]
-    .sort((a, b) => b.date - a.date).slice(0, HISTORY_LIMIT)).then(() => {
+  try {
+    await updateHistory(history => jobs.get(j.jobId) !== j ? history :
+      [entry, ...history.filter(h => h.key !== j.jobId)].sort((a, b) => b.date - a.date).slice(0, HISTORY_LIMIT));
+    delete j.historyError;
     j.archived = true;
-    for (const old of jobList().filter(job => !isActive(job)).slice(HISTORY_LIMIT)) {
+    for (const old of jobList().filter(job => job.archived && !history.some(h => h.key === job.jobId))) {
       jobs.delete(old.jobId);
       logs.delete(old.jobId);
     }
+  } catch {
+    // Keep uncommitted results in the session even when history is at its limit.
+    // The alarm survives worker suspension between attempts.
+    if (!j.historyError && !retryTimer) retryTimer = setTimeout(retryHistory, 2000);
+    j.historyError = true;
+    chrome.alarms.create(RETRY_ALARM, { delayInMinutes: 1 });
+  } finally {
+    archiving.delete(j.jobId);
     changed();
-  });
+  }
+}
+
+async function retryHistory() {
+  retryTimer = null;
+  await loadJobs();
+  for (const j of jobs.values()) if (j.historyError) addHistory(j);
 }
 
 function updateSettings(patch, replace = false) {
@@ -240,7 +311,7 @@ async function notify(j, title, message) {
   const s = await getSettings();
   if (!s.notifications) return;
   chrome.notifications.create("job:" + j.jobId, {
-    type: "basic", iconUrl: "icons/icon128.png", title, message: message || "", priority: 0
+    type: "basic", iconUrl: "icons/icon128.png", title, message: diagnostic(message), priority: 0
   });
 }
 
@@ -260,6 +331,7 @@ async function startDownload({ url, options, meta = {} }) {
   const yt = parseYouTube(url);
   if (!yt) throw new Error(t("errNotVideo"));
   opts.playlist = yt.kind === "playlist" || !!(opts.playlist && yt.playlistId);
+  if (opts.subtitles.enabled && !opts.subtitles.langs.length) throw new Error(t("subPick"));
   const job = {
     url: (opts.playlist && yt.playlistUrl) || yt.url, videoId: opts.playlist ? null : yt.id,
     title: meta.title || (opts.playlist ? t("playlist") : url),
@@ -293,21 +365,41 @@ async function quickDownload(url, kind, title) {
 // ---------------------------------------------------------------- messaging API
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg?.action) return;
+  const fromExtension = sender.url?.startsWith(chrome.runtime.getURL(""));
   (async () => {
     await languageReady;
-    const fromExtension = sender.url?.startsWith(chrome.runtime.getURL(""));
     if (!fromExtension) {
       const origin = sender.origin || (sender.url && new URL(sender.url).origin);
-      if (!sender.tab || !["https://www.youtube.com", "https://m.youtube.com"].includes(origin)
+      if (!sender.tab || sender.frameId > 0 || !["https://www.youtube.com", "https://m.youtube.com"].includes(origin)
           || !["quick", "jobsForTab"].includes(msg.action)) {
         throw new Error(t("errForbidden"));
       }
+      // Use Chrome's current tab URL, including after YouTube SPA navigation.
+      // Never use a caller-supplied ID to look up another video's status.
+      const yt = parseYouTube(sender.tab.url || sender.url);
+      const page = pageSettings(await getSettings());
+      await loadJobs();
+      if (msg.action === "jobsForTab") return { ...page, jobs: page.pageButton ? jobsForVideo(jobList(), yt?.id) : [] };
+      if (!page.pageButton || !yt?.id || parseYouTube(msg.url)?.id !== yt.id
+          || ![null, undefined, "audio", "video", "subs"].includes(msg.kind)) throw new Error(t("errForbidden"));
+      const job = await quickDownload(yt.url, msg.kind, sender.tab.title);
+      return jobsForVideo([job], yt.id)[0];
     }
     await loadJobs();
     switch (msg.action) {
-      case "host": return await hostRequest(msg.payload);
+      case "host": {
+        const { cmd, path } = msg.payload;
+        if (cmd === "open_file" && (!isMediaPath(path) ||
+            ![...history, ...jobs.values()].some(j => !isActive(j) && j.files?.includes(path)))) {
+          throw new Error(t("revealOnly"));
+        }
+        return await hostRequest(msg.payload);
+      }
       case "download": return await startDownload(msg);
-      case "quick": return await quickDownload(msg.url, msg.kind, msg.title || sender.tab?.title);
+      case "quick": {
+        const job = await quickDownload(msg.url, msg.kind, msg.title || sender.tab?.title);
+        return jobsForVideo([job], job.videoId)[0];
+      }
       case "cancel": return await hostRequest({ cmd: "cancel", jobId: msg.jobId });
       case "dismiss":
         for (const id of msg.jobIds) {
@@ -315,27 +407,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         changed(); return { ok: true };
       case "removeHistory":
-      case "clearHistory":
-        for (const j of jobs.values()) {
-          if (!isActive(j) && (msg.action === "clearHistory" || j.jobId === msg.key)) {
-            jobs.delete(j.jobId); logs.delete(j.jobId);
-          }
-        }
+      case "clearHistory": {
+        const all = msg.action === "clearHistory";
+        const remove = jobList().filter(j => !isActive(j) && (all || j.jobId === msg.key));
+        await updateHistory(history => all ? [] : history.filter(h => h.key !== msg.key));
+        for (const j of remove) { jobs.delete(j.jobId); logs.delete(j.jobId); }
         changed();
-        return updateHistory(history => msg.action === "clearHistory" ? [] : history.filter(h => h.key !== msg.key));
+        return;
+      }
       case "saveSettings": return updateSettings(msg.patch, msg.replace);
       case "logs": return { lines: logs.get(msg.jobId) || [] };
-      case "state": {
-        await historyWrites;
-        const { history = [] } = await chrome.storage.local.get("history");
-        return { jobs: jobList(), history, hostError: lastHostError };
-      }
+      case "state": return { jobs: jobList(), history, hostError: lastHostError };
       case "checkUpdate": return await checkForUpdate({ manual: true });
       case "installUpdate": return await installUpdate();
-      case "jobsForTab": return { jobs: jobList().filter(j => j.videoId).map(j => ({ videoId: j.videoId, status: j.status, percent: j.percent, stage: j.stage, jobId: j.jobId })) };
       default: throw new Error(t("errUnknownCmd", msg.action));
     }
-  })().then(r => sendResponse({ ok: true, data: r }), e => sendResponse({ ok: false, error: e.message }));
+  })().then(r => sendResponse({ ok: true, data: r }), e => sendResponse({ ok: false,
+    error: fromExtension ? diagnostic(e.message) : t(msg.action === "quick" ? "cQuickFailed" : "errForbidden") }));
   return true;
 });
 
@@ -355,12 +443,14 @@ function setupMenus() {
 }
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  const kind = /^ytg-(?:link|page)-(video|subs|audio)$/.exec(info.menuItemId)?.[1];
+  const [, source, kind] = /^ytg-(link|page)-(video|subs|audio)$/.exec(info.menuItemId) || [];
   if (!kind) return;
-  const url = [info.linkUrl, info.srcUrl, info.pageUrl, tab?.url].find(u => u && parseYouTube(u));
+  await languageReady;
+  const urls = source === "link" ? [info.linkUrl] : [info.srcUrl, info.pageUrl, tab?.url];
+  const url = urls.find(u => u && parseYouTube(u));
   if (!url) return toast(t("noLink"));
   const fromPage = url === info.pageUrl || url === tab?.url;
-  try { await quickDownload(url, kind === "video" ? null : kind, fromPage ? tab?.title : ""); }
+  try { await quickDownload(url, kind, fromPage ? tab?.title : ""); }
   catch (e) { toast(e.message); }
 });
 
@@ -462,7 +552,7 @@ async function enterInstallPhase(version, attempt) {
 async function failUpdate(version, error) {
   updateGate = null;
   chrome.alarms.clear(POLL_ALARM);
-  await chrome.storage.local.set({ updateState: { status: "error", version, error, at: Date.now() } });
+  await chrome.storage.local.set({ updateState: { status: "error", version, error: diagnostic(error), at: Date.now() } });
 }
 
 let polling = false;
@@ -522,6 +612,7 @@ async function reinjectContentScripts() {
 
 chrome.alarms.onAlarm.addListener(async alarm => {
   await languageReady;
+  if (alarm.name === RETRY_ALARM) return retryHistory();
   if (alarm.name === "ytg-update-check") checkForUpdate().catch(e => console.warn("update check failed", e));
   if (alarm.name === "ytg-ytdlp") autoUpdateYtdlp().catch(e => console.warn("yt-dlp update failed", e));
   if (alarm.name === POLL_ALARM) pollUpdatedHost();
@@ -536,7 +627,10 @@ chrome.notifications.onClicked.addListener(id => {
 chrome.storage.onChanged.addListener((ch, area) => {
   if (area !== "local" || !ch.settings) return;
   const before = ch.settings.oldValue?.language, after = ch.settings.newValue?.language;
+  pageButtonEnabled = ch.settings.newValue?.pageButton !== false;
   if (before !== after) { I18N.setLanguage(after); setupMenus(); }
+  if (before !== after || ch.settings.oldValue?.pageButton !== ch.settings.newValue?.pageButton)
+    broadcastToTabs(null, pageSettings(ch.settings.newValue));
 });
 
 chrome.runtime.onInstalled.addListener(async details => {
@@ -547,6 +641,7 @@ chrome.runtime.onInstalled.addListener(async details => {
   const { updateState } = await chrome.storage.local.get("updateState");
   if (updateState?.status !== "reloading") return;
   if (updateState.version === CURRENT_VERSION) {
+    await chrome.storage.local.set({ lastInstall: { version: CURRENT_VERSION, at: Date.now() } });
     await chrome.storage.local.remove(["updateState", "update"]);
     chrome.notifications.create({ type: "basic", iconUrl: "icons/icon128.png", title: "YT Grabber",
       message: t("updateInstalled", CURRENT_VERSION) });

@@ -1,34 +1,8 @@
-﻿
-param([switch]$Quiet, [switch]$NoPause)
+﻿param([switch]$Quiet, [switch]$NoPause)
 . (Join-Path $PSScriptRoot 'common.ps1')
-$package = Split-Path $PSScriptRoot
-$app = Join-Path $package 'app'
-if (!(Test-Path -LiteralPath "$app\ytdl_host.exe" -PathType Leaf)) { throw 'Распакуйте архив YT-Grabber.zip целиком.' }
-Get-ChildItem -LiteralPath $package -File -Recurse | Unblock-File
-Stop-InstalledHost
-$files = @(Get-ChildItem -LiteralPath $app -Recurse -File | ForEach-Object { $_.FullName.Substring($app.Length + 1) })
-$list = Get-InstallPath 'installed-files.txt'
-$old = @()
-if (Test-Path -LiteralPath $list) { $old = @(Get-Content -LiteralPath $list -Encoding UTF8) }
-foreach ($rel in $files) {
-    $dest = Get-InstallPath $rel
-    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest)) | Out-Null
-    [IO.File]::Copy((Join-Path $app $rel), $dest, $true)
-}
-foreach ($rel in $old) { if ($files -notcontains $rel) { Remove-ProductFile $rel } }
-[IO.File]::WriteAllLines($list, [string[]]$files, $utf8)
-$config = Get-InstallPath 'config.json'
-if (!(Test-Path -LiteralPath $config)) {
-    $defaults = [ordered]@{ ytdlpPath="$installDir\bin\yt-dlp.exe"; ffmpegPath="$installDir\bin\ffmpeg"; defaultDir="$env:USERPROFILE\Downloads\YT Grabber"; maxConcurrent=2 }
-    [IO.File]::WriteAllText($config, ($defaults | ConvertTo-Json), $utf8)
-}
-$null = Get-InstallPath "$hostName.json"
-$data = [ordered]@{ name=$hostName; description='YT Grabber'; type='stdio'; path="$installDir\ytdl_host.exe"; allowed_origins=@('chrome-extension://ielgkfmkaipmjgmgabobogdjcgdmaejm/') }
-[IO.File]::WriteAllText($manifest, ($data | ConvertTo-Json), $utf8)
-foreach ($browser in $browsers) {
-    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Software\$browser\NativeMessagingHosts\$hostName")
-    try { $key.SetValue('', $manifest) } finally { $key.Dispose() }
-}
+. (Join-Path $PSScriptRoot 'deployment.ps1')
+$null = Install-Release (Split-Path $PSScriptRoot) '' ([Diagnostics.Stopwatch]::StartNew())
+
 $ext = Join-Path $installDir 'extension'
 Write-Host "Помощник установлен. Папка расширения: $ext"
 if (!$Quiet) {

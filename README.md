@@ -51,8 +51,13 @@ and other Chromium browsers. To uninstall, run `Uninstall.bat` and remove the ex
 ### Updates
 
 Settings → **Updates**: YT Grabber checks for a new release every 6 hours and shows a banner in the popup.
-Clicking **Update** downloads the release, verifies its SHA-256, reinstalls the helper and reloads the extension.
-With “Install updates automatically” on, this happens by itself while nothing is downloading.
+Clicking **Update** downloads the release and verifies its SHA-256. Starting with the 1.1.3 helper,
+automatic and one-click updates also require a signed file manifest. The installer stages the files,
+waits for other profiles to release the helper and rolls back if installation or the startup check fails.
+
+Different cuts, audio bitrates and processing options have separate filenames. With overwrite protection
+enabled, an identical result is marked **File already exists**. For downloads made before 1.1.3,
+use **Show in folder** to open the file from Explorer.
 
 ## How it works
 
@@ -76,14 +81,15 @@ and reports progress back. Protocol and internals: [SPEC.md](SPEC.md).
 ## Building from source
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build\build.ps1   # → dist\YT-Grabber.zip
+powershell -ExecutionPolicy Bypass -File build\build.ps1   # → dist\dev\YT-Grabber.zip
 ```
 
-Requires 64-bit Python 3 (PyInstaller is installed into a temporary venv). The script downloads yt-dlp,
-FFmpeg and QuickJS and verifies their checksums. Integration test of an installed helper: `py -3 host\test_host.py`.
+Use Windows PowerShell 5.1 and x64 CPython 3.11–3.14. Python wheels, yt-dlp, FFmpeg and QuickJS
+are pinned and checked by hash. Local builds support manual installation. Offline test commands and
+packaging details are in [the release guide](build/RELEASE.md).
 
 To publish an update, bump `version` in `extension/manifest.json` **and** `VERSION` in `host/ytdl_host.py`,
-build, and attach `dist/YT-Grabber.zip` to a GitHub release tagged `vX.Y.Z`.
+build with `-SignRelease` on the signing machine, and attach `dist/YT-Grabber.zip` to a GitHub release tagged `vX.Y.Z`.
 
 > Please download only videos you have the right to download (your own, openly licensed, etc.)
 > and respect YouTube's Terms of Service and copyright law.
@@ -119,6 +125,11 @@ build, and attach `dist/YT-Grabber.zip` to a GitHub release tagged `vX.Y.Z`.
 
 По умолчанию файлы сохраняются в `Загрузки\YT Grabber`. Удаление — `Uninstall.bat` и удаление расширения;
 скачанные файлы сохранятся.
+
+В [версии 1.1.3](docs/release-1.1.3.md) разные фрагменты и настройки обработки получают отдельные имена.
+При повторной загрузке без перезаписи расширение сообщает, что файл уже существует.
+Для файлов, скачанных до обновления, используйте «Показать в папке».
+При установке дождитесь окончания загрузок во всех профилях браузера.
 
 ### Если что-то не работает
 

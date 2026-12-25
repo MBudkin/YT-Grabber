@@ -1,59 +1,59 @@
-param([int]$WaitPid, [string]$Version, [string]$Attempt, [string]$Cleanup)
-# Started detached by the helper (self_update). Waits for the helper to exit, installs this
-# package over the current installation, records the result in update-status.json (read by the
-# helper's ping) and removes the temporary download folder.
-$ErrorActionPreference = 'Stop'
-$dataDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'YT Grabber'
-$log = Join-Path $dataDir 'update.log'
-$statusDir = Join-Path $dataDir 'update-status'
-# Without a valid attempt id (legacy caller) the update still installs, just without a status record.
-$statusFile = if ($Attempt -match '^[a-z0-9]{8,32}$') { Join-Path $statusDir "$Attempt.json" } else { $null }
-$utf8 = New-Object Text.UTF8Encoding($false)
+﻿param([int]$WaitPid, [string]$Version, [string]$Attempt, [string]$Cleanup)
+# Started detached by the helper. WaitPid remains accepted for older callers.
+# Enter-SetupLock waits for every installed helper, including the process that launched us.
+$timer = [Diagnostics.Stopwatch]::StartNew()
+. (Join-Path $PSScriptRoot 'common.ps1')
+
 function Write-Log([string]$text) {
-    try { Add-Content -LiteralPath $log -Value ("{0:s} {1}" -f (Get-Date), $text) -Encoding UTF8 } catch {}
+    try { Add-Content -LiteralPath (Get-InstallPath 'update.log') -Value ("{0:s} {1}" -f (Get-Date), $text) -Encoding UTF8 } catch {}
 }
+
 function Write-Status([string]$status, [string]$err) {
-    if (!$statusFile) { return }
+    if ($Attempt -cnotmatch '^[a-z0-9]{8,32}\z') { return }
     $data = [ordered]@{ version = $Version; attempt = $Attempt; status = $status; error = $err
         at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
-    try { [IO.Directory]::CreateDirectory($statusDir) | Out-Null
-        [IO.File]::WriteAllText($statusFile, ($data | ConvertTo-Json -Compress), $utf8) } catch {}
+    try {
+        $file = Get-InstallPath "update-status\$Attempt.json"
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+        $tmp = "$file.$([guid]::NewGuid()).tmp"
+        [IO.File]::WriteAllText($tmp, ($data | ConvertTo-Json -Compress), $utf8)
+        if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp, $file, [NullString]::Value) }
+        else { [IO.File]::Move($tmp, $file) }
+    } catch { Write-Log "Status $status failed: $_" }
+    finally { if ($tmp -and [IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 }
-# Only one installer at a time (several browser profiles may request the same update).
-$mutex = New-Object Threading.Mutex($false, 'Local\YTGrabberUpdate')
+
+# Also coordinate with older detached updaters that only know this mutex.
+$mutex = [Threading.Mutex]::new($false, 'Local\YTGrabberUpdate')
+$owned = $false
 $code = 0
 try {
-    if (!$mutex.WaitOne([TimeSpan]::FromMinutes(5))) { throw 'another update is still running' }
-    # Drop status records of old attempts.
-    Get-ChildItem -LiteralPath $statusDir -Filter '*.json' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ne "$Attempt.json" -and $_.LastWriteTime -lt (Get-Date).AddDays(-1) } |
-        Remove-Item -Force -ErrorAction SilentlyContinue
+    try { $owned = $mutex.WaitOne([TimeSpan]::FromSeconds($waitSeconds)) }
+    catch [Threading.AbandonedMutexException] { $owned = $true }
+    if (!$owned) { throw 'Другое обновление ещё выполняется.' }
+    if (!$Version) { throw 'Не указана версия обновления.' }
     Write-Status 'installing' ''
-    if ($WaitPid) {
-        $proc = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
-        if ($proc) { $null = $proc.WaitForExit(30000) }
-    }
-    $installer = Join-Path $PSScriptRoot 'install.ps1'
-    for ($try = 1; ; $try++) {
-        try { & $installer -Quiet *> $null; break }
-        catch {
-            Write-Log "try ${try}: $_"
-            if ($try -ge 4) { throw }
-            Start-Sleep -Seconds 3
-        }
-    }
+    $statusDir = Get-InstallPath 'update-status'
+    Get-ChildItem -LiteralPath $statusDir -File -Filter '*.json' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -cmatch '^[a-z0-9]{8,32}\.json\z' -and $_.Name -ne "$Attempt.json" -and
+            $_.LastWriteTime -lt (Get-Date).AddDays(-1) } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    . (Join-Path $PSScriptRoot 'deployment.ps1')
+    $installed = Install-Release (Split-Path $PSScriptRoot) $Version $timer
     Write-Status 'ok' ''
-    Write-Log "installed $Version from $(Split-Path $PSScriptRoot)"
+    Write-Log "installed $installed (requested $Version)"
 } catch {
     Write-Status 'failed' "$_"
     Write-Log "FAILED: $_"
     $code = 1
 } finally {
-    try { $mutex.ReleaseMutex() } catch {}
+    if ($owned) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
     if ($Cleanup) {
         $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
         $full = [IO.Path]::GetFullPath($Cleanup)
-        if ([IO.Path]::GetDirectoryName($full) -eq $temp -and (Split-Path -Leaf $full) -like 'ytgrabber-update-*') {
+        if ([IO.Path]::GetDirectoryName($full) -eq $temp -and (Split-Path -Leaf $full) -like 'ytgrabber-update-*' -and
+            $PSScriptRoot -eq "$full\pkg\YT-Grabber\setup") {
             Set-Location -LiteralPath $temp
             Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue
         }

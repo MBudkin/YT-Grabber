@@ -1,4 +1,4 @@
-import { getSettings, DEFAULT_SETTINGS, QUALITIES, sendBg, t, I18N, fmtDate } from "./common.js";
+import { getSettings, DEFAULT_SETTINGS, QUALITIES, sendBg, t, I18N, fmtDate, diagnostic } from "./common.js";
 
 const $ = s => document.querySelector(s);
 async function bg(message) {
@@ -23,34 +23,52 @@ document.title = t("optionsTitle");
 $("#extId").textContent = chrome.runtime.id;
 $("#extVersion").textContent = "v" + chrome.runtime.getManifest().version;
 
-async function check() {
+function showWarning(warning) {
+  $("#configWarning").hidden = !warning;
+  $("#configWarning").textContent = diagnostic(warning);
+}
+
+async function check(refresh = false) {
+  $("#recheck").disabled = true;
   $("#stHost").textContent = t("checking"); $("#stHost").className = "";
+  $("#stYtdlp").textContent = t("checking"); $("#stYtdlp").className = "";
+  $("#stFfmpeg").textContent = "—"; $("#stFfmpeg").className = "";
+  let connected = false;
   try {
-    const { config } = await host({ cmd: "get_config" });
+    const { config, configWarning } = await host({ cmd: "get_config" });
+    connected = true;
+    $("#installHelp").hidden = true;
+    $("#stHost").textContent = t("reachable"); $("#stHost").className = "ok";
+    showWarning(configWarning);
     $("#cfgDir").value = config.defaultDir || "";
     $("#cfgYtdlp").value = config.ytdlpPath || "";
     $("#cfgFfmpeg").value = config.ffmpegPath || "";
     $("#cfgConcurrent").value = String(config.maxConcurrent || 2);
-    const p = await host({ cmd: "ping" });
+    const p = await host({ cmd: "ping", fast: true });
+    showWarning(p.configWarning || configWarning);
     $("#stHost").textContent = t("working", p.hostVersion); $("#stHost").className = "ok";
-    $("#stYtdlp").textContent = `${p.ytdlpVersion} — ${p.ytdlpPath}`;
-    $("#stFfmpeg").textContent = p.ffmpeg ? p.ffmpegPath || t("found") : t("ffmpegNotFound");
+    $("#stFfmpeg").textContent = p.ffmpeg ? t("found") : t("ffmpegNotFound");
     $("#stFfmpeg").className = p.ffmpeg ? "ok" : "bad";
-    $("#installHelp").hidden = true;
+    const full = await host({ cmd: "ping", refresh });
+    $("#stYtdlp").textContent = full.ytdlpVersion || diagnostic(full.ytdlpError) || t("versionUnknown");
+    $("#stYtdlp").className = full.ytdlpVersion ? "ok" : "bad";
   } catch (e) {
-    $("#stHost").textContent = e.message; $("#stHost").className = "bad";
-    $("#stYtdlp").textContent = $("#stFfmpeg").textContent = "—";
-    $("#stFfmpeg").className = "";
-    $("#installHelp").hidden = e.message !== t("errNotInstalled");
-  }
+    if (connected) {
+      $("#stYtdlp").textContent = e.message; $("#stYtdlp").className = "bad";
+    } else {
+      $("#stHost").textContent = e.message; $("#stHost").className = "bad";
+      $("#stYtdlp").textContent = "—";
+      $("#installHelp").hidden = e.message !== t("errNotInstalled");
+    }
+  } finally { $("#recheck").disabled = false; }
 }
 
-$("#recheck").onclick = check;
+$("#recheck").onclick = () => check(true);
 $("#updateYtdlp").onclick = async () => {
   const out = $("#updateOut"); out.hidden = false; out.textContent = t("updatingYtdlp");
   const button = $("#updateYtdlp");
   button.disabled = true;
-  try { const r = await host({ cmd: "update_ytdlp" }); out.textContent = r.output || t("done"); await check(); }
+  try { const r = await host({ cmd: "update_ytdlp" }); out.textContent = diagnostic(r.output) || t("done"); await check(); }
   catch (e) { out.textContent = t("errorPrefix", e.message); }
   finally { button.disabled = false; }
 };
@@ -60,11 +78,15 @@ $("#pickDir").onclick = async () => {
 };
 $("#saveCfg").onclick = async () => {
   try {
+    const defaultDir = $("#cfgDir").value.trim();
+    // An empty value asks the host to restore its Downloads folder.
+    if (defaultDir && !/^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i.test(defaultDir))
+      throw new Error(t("absoluteDir"));
     await host({ cmd: "set_config", config: {
-      defaultDir: $("#cfgDir").value.trim(), ytdlpPath: $("#cfgYtdlp").value.trim(),
+      defaultDir, ytdlpPath: $("#cfgYtdlp").value.trim(),
       ffmpegPath: $("#cfgFfmpeg").value.trim(), maxConcurrent: Number($("#cfgConcurrent").value)
     } });
-    $("#cfgMsg").textContent = t("saved"); check();
+    $("#cfgMsg").textContent = t("saved"); await check(true);
   } catch (e) { $("#cfgMsg").textContent = t("errorPrefix", e.message); }
 };
 
@@ -84,13 +106,23 @@ $("#setAutoYtdlp").onchange = e => saveSettings({ autoUpdateYtdlp: e.target.chec
 
 // ---------------------------------------------------------------- updates
 async function renderUpdate(error) {
-  const { update, updateState } = await chrome.storage.local.get(["update", "updateState"]);
+  const { update, updateState, lastInstall } = await chrome.storage.local.get(["update", "updateState", "lastInstall"]);
   const msg = $("#updateMsg"), btn = $("#installUpdate");
+  const status = $("#stUpdate");
+  status.className = "";
+  if (updateState?.status === "error") {
+    status.textContent = t("updateError", diagnostic(updateState.error));
+    status.className = "bad";
+  } else if (updateState) status.textContent = t("updating", updateState.version);
+  else if (lastInstall) {
+    status.textContent = `v${lastInstall.version} · ${fmtDate(lastInstall.at)}`;
+    status.className = "ok";
+  } else status.textContent = "—";
   btn.hidden = !update?.available;
   if (update?.available) btn.textContent = t("installUpdate", "v" + update.latest);
   if (error) msg.textContent = t("checkFailed", error);
   else if (updateState?.status === "installing" && Date.now() - updateState.at < 5 * 60000) msg.textContent = t("updating", updateState.version);
-  else if (updateState?.status === "error") msg.textContent = t("updateError", updateState.error);
+  else if (updateState?.status === "error") msg.textContent = t("updateError", diagnostic(updateState.error));
   else if (update && !update.available) msg.textContent = t("upToDate") + " " + t("lastChecked", fmtDate(update.checkedAt));
   else msg.textContent = update ? t("lastChecked", fmtDate(update.checkedAt)) : "";
 }
@@ -128,7 +160,8 @@ $("#importFile").onchange = async e => {
 };
 $("#clearHistory").onclick = async () => {
   if (!confirm(t("confirmClear"))) return;
-  await bg({ action: "clearHistory" }); $("#dataMsg").textContent = t("historyCleared");
+  try { await bg({ action: "clearHistory" }); $("#dataMsg").textContent = t("historyCleared"); }
+  catch (e) { $("#dataMsg").textContent = t("errorPrefix", e.message); }
 };
 $("#resetAll").onclick = async () => {
   if (!confirm(t("confirmReset"))) return;

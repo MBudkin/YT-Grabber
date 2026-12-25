@@ -1,6 +1,7 @@
 import {
   DEFAULT_OPTIONS, QUALITIES, SUB_LANGS, SPONSOR_CATS, getSettings, parseYouTube,
-  fmtDuration, fmtBytes, fmtDate, describeOptions, deepMerge, sendBg, t, I18N
+  fmtDuration, fmtBytes, fmtDate, describeOptions, deepMerge, sendBg, t, I18N,
+  diagnostic, isMediaPath, selectStreams
 } from "./common.js";
 
 const $ = s => document.querySelector(s);
@@ -14,6 +15,7 @@ let activeTab = null;
 let history = [];
 let starting = false;
 let infoFailed = false;
+let infoRequest = 0, infoCookies = "", targetTitle = "";
 let sessionJobs = [];
 
 // ------------------------------------------------------------ messaging
@@ -59,10 +61,15 @@ async function init() {
 
 async function checkHost() {
   try {
-    hostInfo = await host({ cmd: "ping" });
+    hostInfo = await host({ cmd: "ping", fast: true });
     $("#hostDot").className = "dot ok";
-    $("#hostDot").title = t("hostTooltip", hostInfo.hostVersion, hostInfo.ytdlpVersion) + t(hostInfo.ffmpeg ? "ffmpegOk" : "ffmpegMissing");
-    if (!hostInfo.ffmpeg) showBanner(t("bannerFfmpeg"));
+    $("#hostDot").title = t("hostTooltip", hostInfo.hostVersion) +
+      (hostInfo.ytdlpVersion ? " · yt-dlp " + hostInfo.ytdlpVersion : "") + t(hostInfo.ffmpeg ? "ffmpegOk" : "ffmpegMissing");
+    const warnings = [];
+    if (hostInfo.configWarning) warnings.push(escapeHtml(diagnostic(hostInfo.configWarning)));
+    if (!hostInfo.ffmpeg) warnings.push(t("bannerFfmpeg"));
+    if (hostInfo.ytdlpError) warnings.push(escapeHtml(diagnostic(hostInfo.ytdlpError)));
+    if (warnings.length) showBanner(warnings.join("<br>"));
     fillFolders();
     updateDownloadBtn();
   } catch (e) {
@@ -77,6 +84,9 @@ function showBanner(html) { const b = $("#hostBanner"); b.innerHTML = html; b.hi
 
 // ------------------------------------------------------------ target video
 async function setTarget(yt, pageTitle) {
+  const request = ++infoRequest;
+  infoCookies = opts.cookiesFromBrowser;
+  targetTitle = pageTitle;
   target = yt; info = null; infoFailed = false;
   $("#noVideo").hidden = true;
   $("#videoCard").hidden = false;
@@ -93,8 +103,8 @@ async function setTarget(yt, pageTitle) {
   updateDownloadBtn();
 
   try {
-    const r = await host({ cmd: "info", url: yt.url, playlist: yt.kind === "playlist" });
-    if (target !== yt) return;
+    const r = await host({ cmd: "info", url: yt.url, playlist: yt.kind === "playlist", cookiesFromBrowser: infoCookies });
+    if (request !== infoRequest) return;
     info = r.data;
     $("#vTitle").classList.remove("skeleton");
     $("#vTitle").textContent = info.playlist && yt.kind === "playlist" ? info.playlist.title : info.title;
@@ -105,7 +115,7 @@ async function setTarget(yt, pageTitle) {
     if (info.playlist) $("#plCount").textContent = `(${info.playlist.count})`;
     renderControls();
   } catch (e) {
-    if (target !== yt) return;
+    if (request !== infoRequest) return;
     $("#vTitle").classList.remove("skeleton");
     infoFailed = true;
     if (!title) $("#vTitle").textContent = yt.url;
@@ -192,7 +202,8 @@ function bindControls() {
   $("#useCurrentTime").onclick = useCurrentTime;
   $("#resetAdvanced").onclick = () => {
     const dir = opts.outputDir;
-    opts = deepMerge(DEFAULT_OPTIONS, { outputDir: dir });
+    opts = structuredClone(DEFAULT_OPTIONS);
+    opts.outputDir = dir;
     commit(); toast(t("settingsReset"));
   };
   $("#downloadBtn").onclick = download;
@@ -216,7 +227,8 @@ function bindControls() {
 }
 
 function commit() {
-  renderControls();
+  if (target && infoCookies !== opts.cookiesFromBrowser) setTarget(target, targetTitle);
+  else renderControls();
   saveSettings({ options: opts }).catch(e => toast(e.message));
 }
 
@@ -256,13 +268,13 @@ function renderControls() {
   if (renderControls.extrasKey !== extrasKey) { renderControls.extrasKey = extrasKey; renderControls.extras = []; }
   const extras = renderControls.extras;
   for (const c of [...known, ...selected]) if (selected.includes(c) && !base.includes(c) && !extras.includes(c)) extras.push(c);
-  const langs = avail ? [...base, ...extras].filter(code => avail.has(code)) : [];
+  const langs = [...base, ...extras].filter(code => !avail || avail.has(code));
   $("#subLangChips").replaceChildren(...langs.map(l => {
-    const manual = info?.subtitles?.some(s => s.lang === l);
+    const manual = avail && info?.subtitles?.some(s => s.lang === l);
     const chip = document.createElement("button");
     chip.dataset.v = l;
     chip.classList.toggle("active", opts.subtitles.langs.includes(l));
-    chip.title = info ? t(manual ? "subManual" : avail.has(l) ? "subAuto" : "subNone") : "";
+    chip.title = avail ? t(manual ? "subManual" : "subAuto") : "";
     chip.textContent = l + (!manual && avail?.has(l) ? "*" : "");
     return chip;
   }));
@@ -309,46 +321,26 @@ function advancedCount() {
   return n;
 }
 
-function estimateSize() {
+function estimateSize(streams) {
   if (!info?.formats || info.is_live || opts.section.start || opts.section.end) return null;
-  const formats = info.formats;
-  const size = f => f && (f.filesize || (info.duration * (f.tbr || (f.vcodec === "none" ? f.abr : f.vbr)) * 125)) || null;
-  const compat = opts.container === "mp4" && opts.preferCompat;
-  const audio = formats.filter(f => f.vcodec === "none" && f.acodec !== "none");
-  const bestAudio = (compat && opts.mode !== "audio" && audio.filter(f => f.ext === "m4a").at(-1)) || audio.at(-1);
-  const combinedSize = video => size(video) && size(bestAudio) ? size(video) + size(bestAudio) : null;
-  if (opts.formatId) {
-    const [id, addAudio] = opts.formatId.split("+");
-    const chosen = formats.find(f => f.format_id === id);
-    return addAudio ? combinedSize(chosen) : size(chosen);
-  }
-  if (opts.mode === "audio") {
-    if (opts.audioFormat === "best") return size(bestAudio);
+  if (!opts.formatId && opts.mode === "audio" && opts.audioFormat !== "best") {
     const bitrate = /^(\d+)K$/i.exec(opts.audioQuality);
     return bitrate && info.duration ? Number(bitrate[1]) * 125 * info.duration : null;
   }
-  const cap = opts.quality === "best" ? Infinity : opts.quality;
-  const videos = formats.filter(f => f.vcodec !== "none" && f.height > 0 && f.height <= cap);
-  const separate = videos.filter(f => f.acodec === "none");
-  const candidates = opts.mode === "video_only" || (separate.length && bestAudio)
-    ? separate : videos.filter(f => f.acodec !== "none");
-  // yt-dlp returns formats in ascending preference. Retain that order for ties.
-  candidates.sort((a, b) => a.height - b.height ||
-    (compat && Number(/^avc|^h264/.test(a.vcodec)) - Number(/^avc|^h264/.test(b.vcodec))) ||
-    (!opts.fps60 && Number(a.fps <= 30) - Number(b.fps <= 30)));
-  const video = candidates.at(-1);
-  return video?.acodec === "none" && opts.mode !== "video_only" ? combinedSize(video) : size(video);
+  const sizes = streams.map(f => f.filesize || info.duration * (f.tbr || (f.vcodec === "none" ? f.abr : f.vbr)) * 125);
+  return sizes.length && sizes.every(Boolean) ? sizes.reduce((a, b) => a + b) : null;
 }
 
 function availableLanguages() {
-  if (!info || target?.kind === "playlist") return null;
+  if (!info || target?.kind === "playlist" || (opts.playlist && target?.playlistId)) return null;
   const codes = key => info[key + "Codes"] || (info[key] || []).map(track => track.lang);
   return new Set([...codes("subtitles"), ...(opts.subtitles.auto ? codes("autoCaptions") : [])]);
 }
 
 function subtitleProblem(playlist) {
-  if (!opts.subtitles.enabled || playlist) return "";
+  if (!opts.subtitles.enabled) return "";
   if (!opts.subtitles.langs.length) return t("subPick");
+  if (playlist) return "";
   const available = availableLanguages();
   if (!available) return t(infoFailed ? "subUnknown" : "subChecking");
   const missing = opts.subtitles.langs.filter(code => code === "all" ? !available.size :
@@ -356,15 +348,25 @@ function subtitleProblem(playlist) {
   return missing.length ? t("subMissing", missing.join(", ")) : "";
 }
 
+function formatProblem(playlist, streams) {
+  if (!playlist && opts.container === "webm" && (opts.mode !== "audio" || opts.formatId)
+      && info?.formats?.length && !streams.length) return t("webmUnavailable");
+  return "";
+}
+
 function updateDownloadBtn() {
   const btn = $("#downloadBtn");
   const playlist = target?.kind === "playlist" || !!(opts.playlist && target?.playlistId);
   const problem = target ? subtitleProblem(playlist) : "";
+  const streams = selectStreams(info?.formats || [], opts);
+  const incompatible = formatProblem(playlist, streams);
+  $("#formatStatus").hidden = !incompatible;
+  $("#formatStatus").textContent = incompatible;
   $("#subStatus").hidden = !problem;
   $("#subStatus").textContent = problem;
-  btn.disabled = !target || !hostInfo || starting || !!problem || (!!opts.formatId && !info && !playlist);
+  btn.disabled = !target || !hostInfo || starting || !!problem || !!incompatible || (!!opts.formatId && !info && !playlist);
   $("#dlMain").textContent = t(playlist ? "downloadPlaylistBtn" : "download");
-  const size = estimateSize();
+  const size = estimateSize(streams);
   $("#dlSub").textContent = describeOptions({ ...opts, playlist, subtitles: problem ? { enabled: false } : opts.subtitles })
     + (!playlist && size ? " · ≈" + fmtBytes(size) : "");
 }
@@ -411,7 +413,8 @@ async function download() {
   if (!target || starting) return;
   const usePlaylist = target.kind === "playlist" || !!(opts.playlist && target.playlistId);
   const url = usePlaylist ? (target.playlistUrl || target.url) : target.url;
-  if (!hostInfo || subtitleProblem(usePlaylist) || (opts.formatId && !info && !usePlaylist)) return;
+  if (!hostInfo || subtitleProblem(usePlaylist) || formatProblem(usePlaylist, selectStreams(info?.formats || [], opts))
+      || (opts.formatId && !info && !usePlaylist)) return;
   const options = structuredClone({ ...opts, playlist: usePlaylist });
   starting = true;
   updateDownloadBtn();
@@ -441,25 +444,66 @@ const ICONS = {
 };
 const STAGES = { queued: "stQueued", downloading: "stDownloading", merging: "stMerging", postprocessing: "stPostprocessing" };
 
+function fileActions(path, index) {
+  const play = isMediaPath(path) ? `<button data-act="open" data-file="${index}" title="${t("actOpen")}">${ICONS.play}</button>` : "";
+  return play + `<button data-act="reveal" data-file="${index}" title="${t("actReveal")}">${ICONS.folder}</button>`;
+}
+
+function resultName(path) {
+  return escapeHtml(path.split(/[\\/]/).at(-1));
+}
+
+// Only report a height from the host's structured variant suffix. An arbitrary
+// title may mention a different resolution. Bitrate and codecs aren't probed here.
+function resultFormat(path) {
+  if (!isMediaPath(path)) return "";
+  const name = path.split(/[\\/]/).at(-1);
+  const height = /\[(?:[^\[\]]* )?(\d+p) (?:[^\[\]]* )?[a-f\d]{12}\]\.[^.]+$/i.exec(name)?.[1];
+  return [height, name.split(".").at(-1).toUpperCase()].filter(Boolean).join(" · ");
+}
+
+function renderFiles(j) {
+  const files = j.files || [];
+  if (!files.length) return "";
+  if (files.length === 1 && !j.options?.playlist) {
+    const name = resultName(files[0]);
+    return `<div class="result-name" title="${name}">${name}</div>`;
+  }
+  const existing = j.existingFiles?.length;
+  const count = t("savedCount", files.length) + (existing && !j.existing ? " · " + t("existingCount", existing) : "");
+  return `<details class="results"><summary>${count}</summary></details>`;
+}
+
+function expandFiles(el, job) {
+  if (!el.open || el.childElementCount > 1) return;
+  const existing = new Set(job.existingFiles);
+  el.insertAdjacentHTML("beforeend", job.files.map((path, i) =>
+    `<div class="result"><span>${resultName(path)}${existing.has(path) ? " · " + t("alreadyExists") : ""}</span>
+      <div class="iact">${fileActions(path, i)}</div></div>`).join(""));
+}
+
 function renderJobs(live) {
   sessionJobs = live;
   const records = new Map(history.map(h => [h.key, { ...h, jobId: h.key, status: h.status || "done", finishedAt: h.date }]));
   for (const j of live) {
-    if (["running", "queued"].includes(j.status) || records.has(j.jobId) || (!j.archived && j.status !== "done"))
-      records.set(j.jobId, j);
+    if (!records.has(j.jobId)) records.set(j.jobId, j);
   }
-  const active = live.filter(j => ["running", "queued"].includes(j.status)).length;
+  const active = [...records.values()].filter(j => ["running", "queued"].includes(j.status)).length;
   $("#jobsCount").hidden = !active; $("#jobsCount").textContent = active;
   const q = $("#historySearch").value.trim().toLowerCase();
   const jobs = [...records.values()].filter(j => !q || (j.title || "").toLowerCase().includes(q))
     .sort((a, b) => (b.finishedAt || b.startedAt) - (a.finishedAt || a.startedAt));
+  const expanded = new Map($$("#jobsList details[open]").map(el => [el.closest("[data-job]").dataset.job, el]));
   $("#jobsEmpty").hidden = jobs.length > 0;
   $("#jobsEmpty").textContent = t(q ? "nothingFound" : "historyEmpty");
   $("#jobsList").innerHTML = jobs.map(j => {
     const running = ["running", "queued"].includes(j.status);
     const indet = running && (j.stage !== "downloading" || j.percent == null);
+    const resume = j.options?.playlist && j.files?.length && ["cancelled", "error"].includes(j.status);
+    const error = escapeHtml(diagnostic(j.error));
+    const output = j.files?.length === 1 && resultFormat(j.files[0]);
     let meta;
-    if (j.status === "done") meta = `<span class="status-ok">${t("done")}</span>`;
+    if (j.status === "done") meta = `<span class="status-ok">${t(j.existing ? "alreadyExists" : "downloaded")}</span>`;
     else if (j.status === "cancelled") meta = `<span>${t("cancelled")}</span>`;
     else if (j.status === "error") meta = `<span class="status-err">${t(j.files?.length ? "savedWithError" : "error")}</span>`;
     else meta = `<span>${t(STAGES[j.stage] || "stDownloading")}${j.item ? " " + escapeHtml(j.item) : ""}</span>` +
@@ -469,31 +513,52 @@ function renderJobs(live) {
       <img class="ithumb" src="${escapeHtml(j.thumbnail || "icons/icon128.png")}" alt="">
       <div class="ibody">
         <div class="ititle" title="${escapeHtml(j.title)}">${escapeHtml(j.title)}</div>
-        <div class="imeta">${meta}${j.finishedAt ? `<span>${fmtDate(j.finishedAt)}</span>` : ""}<span>${escapeHtml(j.options ? describeOptions(j.options) : j.label || "")}</span></div>
+        <div class="imeta">${meta}${j.finishedAt ? `<span>${fmtDate(j.finishedAt)}</span>` : ""}<span>${escapeHtml(j.options ? describeOptions(j.options) : j.label || "")}</span>
+          ${output ? `<span>→ ${escapeHtml(output)}</span>` : ""}</div>
         ${running ? `<div class="bar ${indet ? "indet" : ""}"><i style="width:${j.percent || 0}%"></i></div>` : ""}
-        ${j.status === "error" ? `<div class="ierr" title="${escapeHtml(j.error)}">${escapeHtml(j.error)}</div>` : ""}
+        ${renderFiles(j)}
+        ${j.status === "error" ? `<div class="ierr" title="${error}">${error}</div>` : ""}
+        ${j.historyError ? `<div class="status-err" role="status">${t(j.files?.length ? "historyFailedSaved" : "historyFailed")}</div>` : ""}
+        ${resume ? `<button class="link-btn" data-act="resume" title="${t("resumeHint")}">${t("resume")}</button>` : ""}
       </div>
       <div class="iact">
-        ${j.files?.length ? `<button data-act="open" title="${t("actOpen")}">${ICONS.play}</button><button data-act="reveal" title="${t("actReveal")}">${ICONS.folder}</button>` : ""}
+        ${j.files?.length ? fileActions(j.files[0], 0) : ""}
         ${!running ? `<button data-act="retry" title="${t("actRetry")}">${ICONS.retry}</button>` : ""}
         ${!running ? `<button data-act="page" title="${t("actPage")}">${ICONS.link}</button>` : ""}
         ${live.some(item => item.jobId === j.jobId) ? `<button data-act="log" title="${t("actLog")}">${ICONS.log}</button>` : ""}
         <button data-act="${running ? "cancel" : "dismiss"}" title="${t(running ? "actCancel" : "actDismiss")}">${ICONS.x}</button>
       </div></div>`;
   }).join("");
+  // Avoid rebuilding large playlists on every progress event from other jobs.
+  for (const el of $$("#jobsList details")) {
+    const id = el.closest("[data-job]").dataset.job;
+    if (expanded.has(id)) el.replaceWith(expanded.get(id));
+    else el.ontoggle = () => expandFiles(el, records.get(id));
+  }
   $("#jobsList").onclick = async e => {
     const b = e.target.closest("button[data-act]"); if (!b) return;
     const id = b.closest("[data-job]").dataset.job;
     const j = jobs.find(x => x.jobId === id);
+    const path = j.files?.[Number(b.dataset.file)];
     try {
       switch (b.dataset.act) {
         case "cancel": await bg({ action: "cancel", jobId: id }); break;
         case "dismiss": await bg({ action: "removeHistory", key: id }); break;
         case "page": await chrome.tabs.create({ url: j.url }); break;
-        case "open": await host({ cmd: "open_file", path: j.files[0] }); break;
-        case "reveal": await host({ cmd: "reveal", path: j.files[0] }); break;
-        case "retry": await bg({ action: "download", url: j.url, options: j.options, meta: { title: j.title, thumbnail: j.thumbnail } });
+        case "open": if (isMediaPath(path)) await host({ cmd: "open_file", path }); break;
+        case "reveal": await host({ cmd: "reveal", path }); break;
+        case "resume":
+        case "retry": {
+          // Reuse the exact selection (including sparse ranges). Skipping by file
+          // count could silently miss unavailable or reordered playlist entries.
+          let options = j.options;
+          if (b.dataset.act === "resume") {
+            const folder = j.files[0].match(/^(.+[\\/])[^\\/]+$/)?.[1];
+            options = { ...j.options, outputDir: folder || j.options.outputDir, noOverwrites: true };
+          }
+          await bg({ action: "download", url: j.url, options, meta: { title: j.title, thumbnail: j.thumbnail } });
           break;
+        }
         case "log": {
           const { lines } = await bg({ action: "logs", jobId: id });
           const w = window.open("", "_blank", "width=720,height=480");
@@ -520,7 +585,7 @@ async function renderUpdate() {
     if (updateState?.status === "error") {
       const err = document.createElement("div");
       err.className = "status-err";
-      err.textContent = t("updateError", updateState.error);
+      err.textContent = t("updateError", diagnostic(updateState.error));
       b.append(err);
     }
     const actions = document.createElement("div");
